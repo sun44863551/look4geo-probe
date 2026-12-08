@@ -153,7 +153,8 @@ class AIHubAdapter(ProbeAdapter):
                 artifact_paths=[str(output)] if output.exists() else [],
             )
         source_candidates = []
-        for url in dict.fromkeys(URL_PATTERN.findall(answer)):
+        answer_urls = URL_PATTERN.findall(answer) if request.collect_sources else []
+        for url in dict.fromkeys(answer_urls):
             normalized_url = normalize_source_url(url)
             if normalized_url is None:
                 continue
@@ -167,6 +168,9 @@ class AIHubAdapter(ProbeAdapter):
                 )
             )
         sources = merge_sources(source_candidates)
+        capture_status = SourceCaptureStatus.SKIPPED
+        if request.collect_sources:
+            capture_status = SourceCaptureStatus.CAPTURED if sources else SourceCaptureStatus.NONE_EXPOSED
         return PlatformAttempt(
             platform=platform,
             adapter=self.name,
@@ -175,11 +179,7 @@ class AIHubAdapter(ProbeAdapter):
             normalized_answer=answer.strip(),
             citations=citations_from_sources(sources),
             sources=sources,
-            source_capture_status=(
-                SourceCaptureStatus.CAPTURED
-                if sources
-                else SourceCaptureStatus.NONE_EXPOSED
-            ),
+            source_capture_status=capture_status,
             artifact_paths=[str(output)] if output.exists() else [],
             diagnostic=diagnostic or None,
         )

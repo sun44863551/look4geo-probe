@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -66,6 +67,19 @@ _NEEDS_OBSERVATION_UNTARGETED = frozenset({"press", "click"})
 
 class BrowserControlInterrupted(Exception):
     """Do not fall back to another input action when ownership/effect is uncertain."""
+
+
+_APPLIED_INPUT_RESTORE_ERROR = "input completed but temporary input state could not be restored"
+_PERPLEXITY_SOURCE_PANEL = '[class*="max-h-[300px]"][class*="base-ui-disable-scrollbar"]'
+_GROK_ANSWER = '[data-testid="assistant-message"] [data-response-markdown="true"]'
+_GROK_COMPLETED = "Grok 已完成回复|Grok 已完成回覆|Grok (?:has )?(?:finished|completed) (?:responding|the response)"
+_GROK_SOURCE_PANEL_JS = (
+    "const visible = node => Boolean(node?.getClientRects().length); "
+    "const modernTrigger = [...document.querySelectorAll('button[data-testid=conversation-response-sources]')].filter(visible).at(-1); "
+    "const bound = document.getElementById(modernTrigger?.getAttribute('aria-controls')); "
+    "const panel = visible(bound) ? bound : [...document.querySelectorAll('aside,[role=dialog]')]"
+    ".find(node => visible(node) && /^(?:Sources|来源|來源|信源)(?:\\s|$)/i.test((node.innerText||'').trim())); "
+)
 
 
 class GeminiSourceReadInterrupted(RuntimeError):
@@ -220,7 +234,18 @@ PLATFORMS = {
         ),
         "login_markers": ("登录", "Sign in", "Continue with X", "Continue with Google"),
         "conversation_marker": "/c/",
-        "answer_selector": '[data-message-author-role="assistant"], [class*="assistant"], [class*="response"], [class*="markdown"]',
+        "answer_selector": _GROK_ANSWER + ', [data-message-author-role="assistant"], [class*="assistant"], [class*="response"], [class*="markdown"]',
+    },
+    "copilot": {
+        "url": "https://copilot.com/chat",
+        "textbox": ("Message Copilot", "Ask Copilot", "向 Copilot 发送消息", "询问 Copilot"),
+        "composer_selector": (
+            '#m365-chat-editor-target-element, textarea#userInput, '
+            '[role="textbox"][aria-label="Message Copilot"]'
+        ),
+        "login_markers": ("Sign in", "登录"),
+        "conversation_marker": "/chat/conversation/",
+        "answer_selector": '[data-testid="markdown-reply"], [data-content="ai-message"]',
     },
 }
 for _platform_config in PLATFORMS.values():
@@ -306,7 +331,6 @@ PLATFORMS["gemini"].update(
 )
 PLATFORMS["perplexity"].update(
     {
-        "answer_sources_only": True,
         "source_trigger_labels": ("个来源", "来源", "Sources"),
         "source_panel_selectors": ('[class*="max-h-[300px]"]',),
         "source_panel_labels": ("来源", "Sources", "链接"),
@@ -323,6 +347,17 @@ PLATFORMS["grok"].update(
         "source_card_selectors": ("a[href]",),
         "excluded_source_domains": ("grok.com",),
     }
+)
+PLATFORMS["copilot"].update(
+    source_trigger_selectors=(
+        'button[aria-label="Sources" i]', 'button[aria-label="来源"]',
+        'button[aria-label^="View sources" i]',
+    ),
+    source_panel_selectors=('[role="dialog"]', '[role="complementary"]'),
+    source_panel_labels=("Sources", "来源", "引用"),
+    source_card_selectors=("a[href]",),
+    excluded_source_domains=("copilot.com", "copilot.microsoft.com"),
+    document_source_fallback=False,
 )
 REF_PATTERN = re.compile(r"(@e\d+)\s+textbox\s+\"([^\"]+)\"")
 BUTTON_REF_PATTERN = re.compile(r"(@e\d+)\s+button\s+\"([^\"]+)\"")
@@ -603,6 +638,7 @@ class BskCliClient:
         self.poll_interval = poll_interval
         self._session_tabs: dict[str, int] = {}
         self._stream_read_sessions: set[str] = set()
+        self._answer_only_sessions: set[str] = set()
         self._sampling_mode_checks: dict[str, list[dict]] = {}
         self._buyer_locales: dict[str, str] = {}
         self._locale_verified: dict[str, bool] = {}
@@ -679,12 +715,13 @@ class BskCliClient:
     async def _run_json(self, *args: str, timeout: float = 30.0) -> dict | list:
         navigation_host = urlsplit(args[1]).hostname if len(args) >= 2 and args[0] == "navigate" else None
         if ("--wait-until" not in args
-                and navigation_host in {"chatgpt.com", "gemini.google.com", "www.perplexity.ai"}):
+                and navigation_host in {"chatgpt.com", "gemini.google.com", "www.perplexity.ai", "copilot.com"}):
             # The caller separately verifies the composer and mode; unrelated
             # network resources need not finish before those checks begin.
             args += ("--wait-until", "domcontentloaded")
         args = self._args_with_pinned_tab(args)
-        mutating = bool(args) and args[0] in _CONTEXT_REQUIRED and "--context" not in args and args[:2] != ("tab", "list")
+        mutating = (bool(args) and args[0] in _CONTEXT_REQUIRED and "--context" not in args
+                    and args[:2] not in {("tab", "list"), ("tab", "select")})
         # 2026-11-01: 流式回答期间页面每帧都在变，`evaluate` 的整页校验几乎必然失效 ⇒
         # 只读型 evaluate 给更大的重试预算（8 次）；其余写命令保持 3 次，避免重复提交。
         attempts = 8 if (bool(args) and args[0] == "evaluate") else 3
@@ -694,7 +731,7 @@ class BskCliClient:
             if mutating and "--session" in call:
                 session_id = call[call.index("--session") + 1]
                 control_tab = self._session_tabs.get(session_id)
-                task_tab_action = call[:2] in {("tab", "close"), ("tab", "select")}
+                task_tab_action = call[:2] == ("tab", "close")
                 if task_tab_action and len(call) > 2 and call[2].isdigit():
                     control_tab = int(call[2])
                 context_id, observation_id = await self._cooperate_context(
@@ -735,7 +772,7 @@ class BskCliClient:
                     raise BrowserControlInterrupted(last_error)
                 if (args[0] == "evaluate" and "const answerText =" in args[1]
                         and any(json.dumps(PLATFORMS[name]["answer_selector"]) in args[1]
-                                for name in ("perplexity", "gemini"))
+                                for name in ("perplexity", "gemini", "copilot", "grok"))
                         and "strict observation changed" in last_error.casefold()):
                     raise RuntimeError(last_error)
                 # 上下文失效 / 页面自行变化 / 扩展瞬时抖动 ⇒ 重新 sync 后重放同一动作
@@ -746,15 +783,21 @@ class BskCliClient:
                     args[0] in {"observe", "evaluate"}
                     and "document changed during observation; observe again" in last_error.casefold()
                 )
-                gemini_citation_not_dispatched = (
-                    args[:2] == ("press", "Enter")
-                    and any(token.startswith("[data-look4geo-gemini-citation=") for token in args)
-                    and "input clock changed before native dispatch" in last_error.casefold()
-                )
                 try:
                     failure_state = json.loads(stdout).get("data") or {}
                 except (ValueError, AttributeError):
                     failure_state = {}
+                # Retry on a fresh control context when native input could not
+                # have landed. Keep the target selector so it is resolved again.
+                has_selector = "--selector" in args or (
+                    args[0] == "click" and len(args) > 1 and args[1].startswith("[")
+                )
+                input_clock_not_dispatched = (
+                    args[0] in {"click", "press", "fill", "focus"}
+                    and has_selector
+                    and failure_state.get("dispatched") is not True
+                    and "input clock changed before native dispatch" in last_error.casefold()
+                )
                 settling_not_dispatched = (
                     failure_state.get("dispatched") is False
                     and "previous operation is still settling" in last_error.casefold()
@@ -765,7 +808,7 @@ class BskCliClient:
                 )
                 if attempt < attempts - 1 and (
                     _RETRYABLE_RE.search(last_error) or navigation_disconnected
-                    or observation_invalidated or gemini_citation_not_dispatched
+                    or observation_invalidated or input_clock_not_dispatched
                     or settling_not_dispatched or selector_read_changed
                 ):
                     await asyncio.sleep(1.2)
@@ -858,6 +901,10 @@ class BskCliClient:
             )
         if isinstance(navigation, dict) and navigation.get("tab_id") is not None:
             self._session_tabs[session_id] = int(navigation["tab_id"])
+        if platform == "copilot" and isinstance(navigation, dict):
+            destination = urlsplit(str(navigation.get("final_url") or ""))
+            if destination.hostname == "copilot.com" and destination.path.rstrip("/") == "/chat/blocked":
+                return self._copilot_region_blocked()
         if platform == "gemini" and isinstance(navigation, dict):
             destination = urlsplit(str(navigation.get("final_url") or ""))
             if destination.hostname == "myaccount.google.com" and destination.path.startswith("/restrictions/"):
@@ -874,6 +921,29 @@ class BskCliClient:
         await self._dismiss_blocking_overlays(session_id, platform)
         observation = await self._run_json("observe", "--session", session_id, timeout=timeout)
         page_text = str(observation.get("text", ""))
+        if platform == "grok":
+            labels = {
+                label.casefold().strip()
+                for label in re.findall(r'@e\d+\s+(?:link|button)\s+"([^"]+)"', page_text)
+            }
+            if labels & {"sign in", "log in", "登录", "登入"} and labels & {"sign up", "注册", "註冊"}:
+                return BrowserProbeOutput(
+                    login_required=True, retryable=False,
+                    diagnostic="Grok displays both sign-in and sign-up controls in the sampling browser",
+                )
+        if platform == "copilot":
+            destination = urlsplit(await self._current_url(session_id))
+            if destination.hostname == "copilot.com" and destination.path.rstrip("/") == "/chat/blocked":
+                return self._copilot_region_blocked()
+            if destination.hostname in {"login.live.com", "login.microsoftonline.com", "account.live.com"} or (
+                destination.hostname == "copilot.com" and destination.path.rstrip("/") in {"/signin", "/login"}
+            ):
+                return BrowserProbeOutput(login_required=True)
+            if destination.hostname != "copilot.com" or destination.path.rstrip("/") != "/chat":
+                return BrowserProbeOutput(
+                    failure=FailureKind.PLATFORM_UNAVAILABLE, retryable=False,
+                    diagnostic="Copilot ordinary new-chat page could not be confirmed; no prompt sent",
+                )
         if platform == "chatgpt" and page_is_rate_limited({"page_text": page_text}):
             return BrowserProbeOutput(failure=FailureKind.RATE_LIMITED, diagnostic=rate_limit_diagnostic({"page_text": page_text}))
         if page_requires_human_verification({"page_text": page_text}):
@@ -903,6 +973,10 @@ class BskCliClient:
         if not textbox_ref and not await self._wait_composer_available(
             session_id, config["composer_selector"]
         ):
+            if platform == "copilot":
+                destination = urlsplit(await self._current_url(session_id))
+                if destination.hostname == "copilot.com" and destination.path.rstrip("/") == "/chat/blocked":
+                    return self._copilot_region_blocked()
             final_url = str(navigation.get("final_url", ""))
             if "sign_in" in final_url or any(
                 marker in page_text for marker in config["login_markers"]
@@ -948,7 +1022,53 @@ class BskCliClient:
                 diagnostic="composer remained disabled before submission",
             )
         await self._assert_non_work_mode(session_id, platform, stage="before_submit")
+        if platform == "copilot":
+            destination = urlsplit(await self._current_url(session_id))
+            if destination.hostname == "copilot.com" and destination.path.rstrip("/") == "/chat/blocked":
+                return self._copilot_region_blocked()
+            if destination.hostname != "copilot.com" or destination.path.rstrip("/") != "/chat":
+                return BrowserProbeOutput(
+                    failure=FailureKind.PLATFORM_UNAVAILABLE, retryable=False,
+                    diagnostic="Copilot ordinary new-chat page changed before submission; no prompt sent",
+                )
         await self._submit_prompt(session_id, platform, textbox_ref, timeout=timeout)
+
+        if platform == "copilot":
+            # Copilot can leave the route on /chat while it starts the new turn.
+            # Give that transition time and never send the draft a second time.
+            send_deadline = asyncio.get_running_loop().time() + min(timeout, 35)
+            for _ in range(18):
+                target = urlsplit(await self._current_url(session_id))
+                if target.hostname == "copilot.com" and target.path.rstrip("/") == "/chat/blocked":
+                    return self._copilot_region_blocked()
+                if target.hostname == "copilot.com" and re.fullmatch(r"/chat/conversation/[^/]+/?", target.path):
+                    break
+                observation = await self._run_json("observe", "--session", session_id, timeout=timeout)
+                visible = str(observation.get("text") or "")
+                if page_requires_human_verification({"page_text": visible}) or any(
+                    marker in visible.casefold()
+                    for marker in ("verification required", "请验证你是真人", "需要验证")
+                ):
+                    return BrowserProbeOutput(
+                        login_required=True, retryable=False,
+                        diagnostic="Copilot requires manual verification after submission; inspect before retrying",
+                    )
+                if page_is_rate_limited({"page_text": visible}):
+                    return BrowserProbeOutput(
+                        failure=FailureKind.RATE_LIMITED, retryable=False,
+                        diagnostic=rate_limit_diagnostic({"page_text": visible}),
+                    )
+                if asyncio.get_running_loop().time() >= send_deadline:
+                    break
+                await asyncio.sleep(self.poll_interval)
+            if not (target.hostname == "copilot.com"
+                    and re.fullmatch(r"/chat/conversation/[^/]+/?", target.path)):
+                draft = (await self._composer_text(session_id, config["composer_selector"])).strip()
+                draft_state = "draft remains in the editor" if draft else "editor is empty"
+                return BrowserProbeOutput(
+                    failure=FailureKind.SEND_FAILED, retryable=False,
+                    diagnostic=f"Copilot did not expose a new conversation after submission ({draft_state}); inspect before retrying",
+                )
 
         deadline = asyncio.get_running_loop().time() + timeout
         previous = ""
@@ -1090,11 +1210,23 @@ class BskCliClient:
                 )
             if page.get("generating") or (
                 platform == "chatgpt" and page.get("completion_confirmed") is False
+            ) or (
+                platform == "grok" and page.get("grok_completion_confirmed") is False
             ):
                 stable_rounds = 0
             elif current_text == previous:
                 stable_rounds += 1
                 if stable_rounds >= 2:
+                    if session_id in self._answer_only_sessions:
+                        try:
+                            conversation_url = await self._current_url(session_id)
+                        except Exception:
+                            conversation_url = None
+                        return BrowserProbeOutput(
+                            conversation_url=conversation_url,
+                            answer=current_text,
+                            source_capture_status=SourceCaptureStatus.SKIPPED,
+                        )
                     answer_links = answer_links_for_text(page, current_text)
                     if not answer_links:
                         answer_links = [
@@ -1120,7 +1252,10 @@ class BskCliClient:
                             )) is not None
                         ])
                         source_status = SourceCaptureStatus.FAILED
-                        source_diagnostic = str(error)
+                        source_diagnostic = (
+                            f"Browser control interrupted: {error}"
+                            if isinstance(error, BrowserControlInterrupted) else str(error)
+                        )
                     if page.get("source_read_diagnostic"):
                         source_status = SourceCaptureStatus.FAILED
                         source_diagnostic = "; ".join(note for note in (
@@ -1130,6 +1265,26 @@ class BskCliClient:
                         conversation_url = await self._current_url(session_id)
                     except Exception:
                         conversation_url = None
+                    source_checks = {}
+                    if platform == "gemini":
+                        sources, source_status, source_diagnostic, source_checks = await self._verify_gemini_sources(
+                            session_id, conversation_url, current_text, page.get("gemini_answer_core"),
+                            sources, source_status, source_diagnostic,
+                        )
+                    elif (
+                        platform == "perplexity" and conversation_url and not sources
+                        and (source_diagnostic or "").startswith("source panel advertised")
+                    ):
+                        try:
+                            recovered = await self._recover_saved_sources(
+                                session_id, platform, conversation_url, current_text
+                            )
+                            if recovered[0]:
+                                sources, source_status, source_diagnostic = recovered
+                        except Exception as error:
+                            detail = f"saved conversation recovery failed: {error}"
+                            source_diagnostic = f"{source_diagnostic}; {detail}" if source_diagnostic else detail
+                            source_status = SourceCaptureStatus.FAILED
                     return BrowserProbeOutput(
                         conversation_url=conversation_url,
                         answer=current_text,
@@ -1139,6 +1294,7 @@ class BskCliClient:
                         source_capture_diagnostic=source_diagnostic,
                         source_evidence={
                             **({"answer_links": answer_links} if platform in {"gemini", "chatgpt"} else {}),
+                            **({"source_checks": source_checks} if source_checks else {}),
                             "sampling_mode_checks": list(self._sampling_mode_checks.get(session_id, [])),
                         },
                     )
@@ -1244,6 +1400,14 @@ class BskCliClient:
             if not isinstance(text, str) or text.strip() != prompt.strip():
                 raise error
 
+    @staticmethod
+    def _copilot_region_blocked() -> BrowserProbeOutput:
+        return BrowserProbeOutput(
+            failure=FailureKind.PLATFORM_UNAVAILABLE, retryable=False,
+            source_capture_status=SourceCaptureStatus.UNSUPPORTED,
+            diagnostic="Microsoft Copilot Chat is unavailable in the browser's region (/chat/blocked)",
+        )
+
     async def _enter_prompt(
         self,
         session_id: str,
@@ -1253,6 +1417,17 @@ class BskCliClient:
         *,
         timeout: float = 30.0,
     ) -> None:
+        if platform == "copilot":
+            selector = PLATFORMS[platform]["composer_selector"]
+            await self._run_json(
+                "fill", "--selector", selector, "--value", prompt,
+                "--session", session_id, timeout=timeout,
+            )
+            draft = (await self._composer_text(session_id, selector)).strip()
+            # The Lexical editor appends these two characters in an aria-hidden span.
+            if prompt.strip() not in {draft, draft.removesuffix("\u200b\u200c").strip()}:
+                raise RuntimeError("Copilot prompt entry could not be verified")
+            return
         if platform == "perplexity":
             # The Search UI remounts its Lexical editor and now labels it with
             # an ellipsis. Resolve the exact visible textbox, never a generic
@@ -1585,6 +1760,14 @@ class BskCliClient:
         *,
         timeout: float = 30.0,
     ) -> None:
+        if platform == "copilot":
+            await self._run_json(
+                "click", "--selector",
+                'main button[aria-label="发送"], main button[aria-label="Send"], '
+                'main button[aria-label="Submit message"], main button[data-testid="sendButton"]',
+                "--session", session_id, timeout=timeout,
+            )
+            return
         if platform == "doubao":
             if not await self._doubao_dialogue_ready(session_id):
                 raise RuntimeError("Doubao conversation mode changed before submission; no prompt sent")
@@ -1705,6 +1888,28 @@ class BskCliClient:
                             PLATFORMS[platform]["composer_selector"],
                             "--session", session_id, timeout=timeout,
                         )
+                except BrowserControlInterrupted as error:
+                    if attempt != 0 or "input clock changed before native dispatch" not in str(error).casefold():
+                        raise
+                    visible = await self._run_json(
+                        "read", "--selector", '[data-message-author-role="user"]',
+                        "--fields-json", json.dumps([{"key": "text", "read": "text"}]),
+                        "--session", session_id, timeout=timeout,
+                    )
+                    turns = visible.get("items")
+                    if visible.get("truncated") or not isinstance(turns, list):
+                        raise
+                    if turns:
+                        latest = turns[-1]
+                        if "text" in latest.get("redacted", []):
+                            raise
+                        if str(latest.get("values", {}).get("text") or "").strip() == before.strip():
+                            return
+                        raise
+                    draft = await self._composer_text(session_id, PLATFORMS[platform]["composer_selector"])
+                    if draft.strip() != before.strip():
+                        raise
+                    continue
                 except RuntimeError:
                     if attempt == 2:
                         raise
@@ -1985,12 +2190,17 @@ class BskCliClient:
                 raise RuntimeError("Streaming answer DOM read was truncated")
             return result.get("items", [])
 
-        nodes = await read(selector, [{"key": "text", "read": "text"}])
+        fields = [{"key": "text", "read": "text"}]
+        modern_grok_nodes = await read(_GROK_ANSWER, fields) if selector == PLATFORMS["grok"]["answer_selector"] else []
+        nodes = modern_grok_nodes or await read(selector, fields)
         entries = []
         source_errors = []
         for node in nodes:
             text = str(node.get("values", {}).get("text") or "").strip()
             if not text:
+                continue
+            if session_id in self._answer_only_sessions:
+                entries.append({"text": text, "links": []})
                 continue
             try:
                 links_result = await self._run_json(
@@ -2011,13 +2221,25 @@ class BskCliClient:
             {"key": "label", "read": "attribute", "attribute": "aria-label"},
         ])
         body = await read("main", [{"key": "text", "read": "text"}])
+        grok_completed = None
+        if modern_grok_nodes:
+            indicators = await read("[aria-live],[role=status],[data-testid=conversation-response-sources]", fields)
+            grok_completed = any(
+                re.search(_GROK_COMPLETED + r"|^\s*\d+\s*(?:sources?|个来源|個來源)\s*$",
+                          str(item.get("values", {}).get("text") or ""), re.I)
+                for item in indicators
+            )
+        stop_pattern = r"停止生成|停止响应|Stop generating|Stop responding|Stop response"
+        if selector == PLATFORMS["copilot"]["answer_selector"]:
+            stop_pattern += r"|^\s*Stop\s*$"
         return {
             "answers": [entry["text"] for entry in entries],
             "answer_entries": entries,
             "source_read_diagnostic": "; ".join(source_errors) or None,
             "links": [],
+            "grok_completion_confirmed": grok_completed,
             "generating": any(re.search(
-                r"停止生成|停止响应|Stop generating|Stop responding|Stop response",
+                stop_pattern,
                 str(button.get("values", {}).get("label") or "") + " "
                 + str(button.get("values", {}).get("text") or ""), re.I
             ) for button in buttons),
@@ -2027,18 +2249,28 @@ class BskCliClient:
     async def _answer_page(self, session_id: str, selector: str) -> dict:
         if session_id in self._stream_read_sessions:
             return await self._read_stream_page(session_id, selector)
+        link_nodes = (
+            "[]" if session_id in self._answer_only_sessions
+            else "answerBlocks(n).flatMap(b => [...b.querySelectorAll('a[href]')])"
+        )
         expression = (
-            "(() => { const nodes = [...document.querySelectorAll("
+            "(() => { const allNodes = [...document.querySelectorAll("
             + json.dumps(selector)
             + ")]; const bodyText = document.body ? (document.body.innerText || '') : ''; "
+            + "const grokNodes=location.hostname==='grok.com' ? [...document.querySelectorAll("
+            + json.dumps(_GROK_ANSWER) + ")] : []; const nodes=grokNodes.length?grokNodes:allNodes; "
+            + "const grokDone=grokNodes.length ? (new RegExp("
+            + json.dumps(_GROK_COMPLETED, ensure_ascii=False) + ",'i').test(bodyText) || "
+            "Boolean(document.querySelector('[data-testid=conversation-response-sources]')?.innerText.trim())) : null; "
             # Baidu splits a turn into multiple markdown blocks. Its enclosing
             # answer container also includes the expanded search results.
             "const answerBlocks = n => "
             + ("[...n.querySelectorAll('.ai-entry-block.ai-markdown')]" if selector == ".ai-entry" else "[n]")
-            + "; const geminiDomText = root => { const parts=[]; "
+            + "; const geminiDomText = (root, omitSourceChips=false) => { const parts=[]; "
             "const walk=n=>{if(n.nodeType===3){parts.push(n.nodeValue||'');return;} "
             "if(n.nodeType!==1 || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(n.tagName) || "
-            "(n!==root && n.getAttribute('aria-hidden')==='true'))return; "
+            "(n!==root && n.getAttribute('aria-hidden')==='true') || "
+            "(omitSourceChips && n.matches('source-inline-chip,sources-carousel-inline')))return; "
             "if(n.tagName==='BR'){parts.push('\\n');return;} "
             "const block=/^(P|DIV|LI|H[1-6]|BLOCKQUOTE|PRE|TR)$/.test(n.tagName); "
             "if(block)parts.push('\\n\\n'); for(const child of n.childNodes)walk(child); "
@@ -2050,7 +2282,7 @@ class BskCliClient:
             "const shownCompact=shown.replace(/\\s+/g,' '), storedCompact=stored.replace(/\\s+/g,' '); "
             "return storedCompact.length > shownCompact.length && storedCompact.startsWith(shownCompact) "
             "? stored : shown;}).filter(Boolean).join('\\n\\n'); "
-            "const answerLinks = n => answerBlocks(n).flatMap(b => [...b.querySelectorAll('a[href]')]); "
+            f"const answerLinks = n => {link_nodes}; "
             "const buttons = [...document.querySelectorAll('button')]; "
             # A stable search summary is not a completed ChatGPT turn. The live
             # web UI exposes completion on the enclosing turn, even while the
@@ -2074,7 +2306,12 @@ class BskCliClient:
             "const accountChanged = location.hostname === 'chatgpt.com' && "
             "[...document.querySelectorAll('[role=alert]')].some(n => "
             "/^Your account changed[.!]?\\s+Send your message again\\b/i.test((n.innerText || '').trim())); "
-            "return {completion_confirmed:completionConfirmed,account_changed:accountChanged,"
+            "const gemini = location.hostname==='gemini.google.com' && latestAnswer?.closest('model-response'); "
+            "const geminiControls = gemini ? [...gemini.querySelectorAll('button[aria-label]')]"
+            ".filter(b=>b.getClientRects().length).map(b=>b.getAttribute('aria-label'))"
+            ".filter(label=>/source|citation|来源|來源|引用/i.test(label)) : []; "
+            "return {completion_confirmed:completionConfirmed,account_changed:accountChanged,grok_completion_confirmed:grokDone,"
+            "gemini_answer_core:gemini ? geminiDomText(latestAnswer,true) : null,gemini_source_controls:geminiControls,"
             "answers:nodes.map(answerText).filter(Boolean),"
             "answer_entries:nodes.map(n => ({text:answerText(n),links:"
             "answerLinks(n).map(a => ({url:a.href,title:"
@@ -2082,21 +2319,148 @@ class BskCliClient:
             "answer_links:nodes.flatMap(n => answerLinks(n).map(a => "
             "({url:a.href,title:(a.innerText || a.textContent || '').trim() || null}))),"
             "links:[...new Set(nodes.flatMap(n => answerLinks(n).map(a => a.href)))],"
-            "generating:yuanbaoStillGenerating || doubaoStillStreaming || doubaoStillResearching || buttons.some(b => "
-            "/停止生成|停止响应|Stop generating|Stop responding|Stop response/i.test("
-            "(b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''))),"
+            "generating:yuanbaoStillGenerating || doubaoStillStreaming || doubaoStillResearching || buttons.some(b => {"
+            "const label=(b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''); "
+            "return /停止生成|停止响应|Stop generating|Stop responding|Stop response/i.test(label) || "
+            "(location.hostname==='copilot.com' && label.trim().toLowerCase()==='stop');}),"
             "rate_limited:/429|rate limit|请求过于频繁|已达到免费搜索次数上限|使用权限将在几小时后重置|free searches limit|距离限制重置还剩|upgrade to supergrok/i.test(bodyText),"
             "page_text:bodyText}; })()"
         )
         try:
             result = await self._run_json("evaluate", expression, "--session", session_id, timeout=30)
         except RuntimeError as error:
-            if selector not in {PLATFORMS[name]["answer_selector"] for name in ("perplexity", "gemini")} or "strict observation changed" not in str(error).casefold():
+            if selector not in {PLATFORMS[name]["answer_selector"] for name in ("perplexity", "gemini", "copilot", "grok")} or "strict observation changed" not in str(error).casefold():
                 raise
             self._stream_read_sessions.add(session_id)
             return await self._read_stream_page(session_id, selector)
         value = self._result_value(result)
         return value if isinstance(value, dict) else {"answers": [], "links": []}
+
+    async def _verify_gemini_sources(
+        self, session_id: str, conversation_url: str | None, answer: str, answer_core: str | None,
+        sources: list[SourceRecord], status: SourceCaptureStatus, diagnostic: str | None,
+    ) -> tuple[list[SourceRecord], SourceCaptureStatus, str | None, dict]:
+        evidence = {"first_pass": {"status": status.value, "source_count": len(sources), "diagnostic": diagnostic}}
+        if (diagnostic or "").startswith("Browser control interrupted:"):
+            return sources, status, diagnostic, evidence
+        try:
+            if not conversation_url:
+                raise RuntimeError("Gemini conversation URL was unavailable")
+            saved, saved_status, saved_note = await self._recover_saved_sources(
+                session_id, "gemini", conversation_url, answer, answer_core=answer_core,
+            )
+            evidence["saved_pass"] = {
+                "status": saved_status.value, "source_count": len(saved), "diagnostic": saved_note,
+            }
+            first_urls = {source.url for source in sources}
+            saved_urls = {source.url for source in saved}
+            evidence["saved_pass"]["new_source_count"] = len(saved_urls - first_urls)
+            sources = merge_sources([*sources, *saved])
+            if saved_status == SourceCaptureStatus.FAILED:
+                return sources, saved_status, saved_note, evidence
+            if first_urls - saved_urls:
+                return sources, SourceCaptureStatus.FAILED, "Gemini source views disagree; all observed links were retained", evidence
+            return sources, saved_status, saved_note, evidence
+        except Exception as error:
+            message = f"Gemini saved conversation verification failed: {error}"
+            evidence["saved_pass"] = {"status": "failed", "source_count": 0, "diagnostic": message}
+            return sources, SourceCaptureStatus.FAILED, message, evidence
+
+    async def _recover_saved_sources(
+        self, session_id: str, platform: str, conversation_url: str, answer: str,
+        *, answer_core: str | None = None,
+    ) -> tuple[list[SourceRecord], SourceCaptureStatus, str | None]:
+        url = urlsplit(conversation_url)
+        hosts, path = (
+            ({"gemini.google.com"}, r"/(?:u/\d+/)?app/[^/]+/?")
+            if platform == "gemini"
+            else ({"perplexity.ai", "www.perplexity.ai"}, r"/(?:search|session)/[^/]+/?")
+        )
+        if (
+            url.scheme != "https"
+            or url.hostname not in hosts
+            or not re.fullmatch(path, url.path)
+        ):
+            raise RuntimeError(f"saved {platform} conversation URL could not be verified")
+        navigation = await self._navigate(session_id, conversation_url, timeout=30)
+        if isinstance(navigation, dict) and navigation.get("tab_id") is not None:
+            self._session_tabs[session_id] = int(navigation["tab_id"])
+        selector = PLATFORMS[platform]["answer_selector"]
+        self._stream_read_sessions.discard(session_id)
+        expected = {comparable_text(answer), comparable_text(answer_core or answer)}
+        previous_links = None
+        stable = 0
+        matched = False
+        for _ in range(10 if platform == "gemini" else 5):
+            await asyncio.sleep(self.poll_interval)
+            if platform == "gemini":
+                # A transient conflict during hydration can enable the stream
+                # reader. Retry the complete DOM on the next observation.
+                self._stream_read_sessions.discard(session_id)
+            page = await self._answer_page(session_id, selector)
+            if page_is_rate_limited(page) or page_requires_human_verification(page):
+                break
+            restored = select_main_answer(platform, page.get("answers", []))
+            observed = {comparable_text(restored), comparable_text(page.get("gemini_answer_core") or restored)}
+            if (
+                restored
+                and bool(expected & observed)
+                and await self._current_url(session_id) == conversation_url
+            ):
+                matched = True
+                links = answer_links_for_text(page, restored)
+                links.extend({"url": link, "title": None} for link in extract_text_urls(restored))
+                if platform == "gemini":
+                    signature = (
+                        frozenset(link.get("url") for link in links),
+                        tuple(page.get("gemini_source_controls") or ()),
+                    )
+                    stable = stable + 1 if signature == previous_links and not page.get("source_read_diagnostic") else 0
+                    previous_links = signature
+                    if stable < 2:
+                        continue
+                sources, status, diagnostic = await self._collect_visible_sources(session_id, platform, links)
+                if (
+                    platform == "gemini"
+                    and status == SourceCaptureStatus.NONE_EXPOSED
+                    and any(re.search(
+                        r"view (?:source|citation)|查看(?:引用)?(?:来源|來源|信源)",
+                        label, re.I,
+                    ) for label in page.get("gemini_source_controls") or ())
+                ):
+                    return sources, SourceCaptureStatus.FAILED, "Gemini showed source controls but their links could not be read"
+                return sources, status, diagnostic
+            stable, previous_links = 0, None
+        if matched:
+            raise RuntimeError(f"saved {platform} source controls or links did not stabilize")
+        raise RuntimeError(f"saved {platform} answer could not be verified")
+
+    async def _copilot_citation_cards(self, session_id: str) -> tuple[list[dict], str | None]:
+        # Copilot renders some in-text citations as buttons instead of anchors.
+        # Read only the links attached to the latest answer's visible buttons.
+        expression = (
+            "(() => { const answer = [...document.querySelectorAll("
+            + json.dumps(PLATFORMS["copilot"]["answer_selector"])
+            + ")].at(-1); if (!answer) return null; "
+            "const cards = []; let unreadable = 0; "
+            "for (const button of answer.querySelectorAll('button[data-citation-group-id], "
+            "button[aria-label^=\"引文:\"], button[aria-label^=\"Citation:\" i]')) { "
+            "if (!button.getClientRects().length) continue; "
+            "let group; try { group = JSON.parse(button.getAttribute('data-grouped-citations')); } "
+            "catch { unreadable++; continue; } "
+            "if (!Array.isArray(group) || !group.length) { unreadable++; continue; } "
+            "for (const card of group) { "
+            "if (typeof card?.url !== 'string' || !/^https?:\\/\\//i.test(card.url)) { unreadable++; continue; } "
+            "cards.push({url:card.url,title:card.title||null}); } } "
+            "return {cards,unreadable}; })()"
+        )
+        result = await self._run_json("evaluate", expression, "--session", session_id, timeout=30)
+        payload = self._result_value(result)
+        if not isinstance(payload, dict) or not isinstance(payload.get("cards"), list):
+            return [], "Copilot citation buttons could not be inspected in the latest answer"
+        unreadable = payload.get("unreadable", 0)
+        diagnostic = f"{unreadable} Copilot citation groups or links could not be read" if unreadable else None
+        return payload["cards"], diagnostic
 
     async def _collect_visible_sources(
         self,
@@ -2106,6 +2470,13 @@ class BskCliClient:
     ) -> tuple[list[SourceRecord], SourceCaptureStatus, str | None]:
         config = PLATFORMS[platform]
         excluded_domains = frozenset(config["excluded_source_domains"])
+        copilot_diagnostic = None
+        if platform == "copilot":
+            try:
+                citation_cards, copilot_diagnostic = await self._copilot_citation_cards(session_id)
+                answer_links = [*answer_links, *citation_cards]
+            except RuntimeError as error:
+                copilot_diagnostic = str(error)
         candidates: list[SourceRecord] = []
         for link in answer_links:
             record = self._source_record(
@@ -2116,6 +2487,9 @@ class BskCliClient:
             )
             if record is not None:
                 candidates.append(record)
+
+        if copilot_diagnostic:
+            return merge_sources(candidates), SourceCaptureStatus.FAILED, copilot_diagnostic
 
         if platform == "chatgpt":
             try:
@@ -2156,10 +2530,10 @@ class BskCliClient:
                     cards = await collect(session_id)
                 except GeminiSourceReadInterrupted as error:
                     cards = error.cards
-                    diagnostics.append(str(error))
                     interrupted = error.control_interrupted
+                    diagnostics.append(f"Browser control interrupted: {error}" if interrupted else str(error))
                 except BrowserControlInterrupted as error:
-                    return merge_sources(candidates), SourceCaptureStatus.FAILED, str(error)
+                    return merge_sources(candidates), SourceCaptureStatus.FAILED, f"Browser control interrupted: {error}"
                 except Exception as error:
                     diagnostics.append(str(error))
                     continue
@@ -2202,6 +2576,8 @@ class BskCliClient:
                 open_state = await self._open_source_panel(session_id, platform)
                 open_error = None
                 break
+            except BrowserControlInterrupted as error:
+                return merge_sources(candidates), SourceCaptureStatus.FAILED, str(error)
             except Exception as error:
                 open_error = error
         if open_error is not None:
@@ -2377,32 +2753,51 @@ class BskCliClient:
         diagnostic = f"ChatGPT citation popovers unresolved: {missing} of {count}" if missing else None
         return cards, diagnostic
 
-    async def _collect_chatgpt_source_group(self, session_id: str, scope: str, index: int, expected_count: int):
+    async def _collect_chatgpt_source_group(
+        self, session_id: str, scope: str, index: int, expected_count: int,
+        *, verified_by_title: dict[str, str] | None = None,
+    ):
         """Resolve the actual page destinations of a grouped inline citation."""
         prefix = "(() => { " + scope + f"const t=triggers[{index}]; "
+        selector = f'[data-look4geo-source-group="{index}"]'
         cards = []
+
+        async def activate_group() -> bool:
+            try:
+                await self._run_json("press", "Enter", "--selector", selector, "--session", session_id)
+            except BrowserControlInterrupted as error:
+                if _APPLIED_INPUT_RESTORE_ERROR not in str(error).casefold():
+                    raise
+                return False
+            return True
+
         try:
             group_found = self._result_value(await self._run_json(
                 "evaluate", prefix +
-                "if(!t)return false; t.scrollIntoView({block:'center',behavior:'instant'}); "
+                "if(!t)return false; "
                 f"t.setAttribute('data-look4geo-source-group','{index}'); "
                 "return true; })()",
                 "--session", session_id,
             ))
-            selector = f'[data-look4geo-source-group="{index}"]'
             if group_found is not True:
                 return cards, False, False
             await self._run_json("scroll-to", "--selector", selector, "--session", session_id)
             if not await self._chatgpt_source_target_ready(session_id, selector):
                 return cards, False, False
+            input_restored = True
             for _ in range(2):
-                await self._run_json("press", "Enter", "--selector", selector, "--session", session_id)
+                if self._result_value(await self._run_json(
+                    "evaluate", prefix + "return t?.getAttribute('aria-expanded')==='true'; })()",
+                    "--session", session_id,
+                )) is True:
+                    break
+                input_restored = await activate_group()
                 await asyncio.sleep(self.poll_interval + 0.5)
                 expanded = self._result_value(await self._run_json(
                     "evaluate", prefix + "return t?.getAttribute('aria-expanded')==='true'; })()",
                     "--session", session_id,
                 ))
-                if expanded is not False:
+                if expanded is not False or not input_restored:
                     break
             panel = None
             for _ in range(4):
@@ -2422,18 +2817,30 @@ class BskCliClient:
                         break
                 await asyncio.sleep(self.poll_interval)
             if panel is None:
+                if not input_restored:
+                    return cards, False, True
                 panel = {"links": [], "buttons": []}
             cards.extend({**link, "inline_citation": True} for link in panel["links"])
-            complete = len(panel["links"]) + len(panel["buttons"]) >= expected_count
+            panel_size = len(panel["links"]) + len(panel["buttons"])
+            complete = panel_size >= expected_count
+            reusable = {}
+            if verified_by_title and panel_size == expected_count:
+                title_counts = Counter(card.get("title") for card in panel["links"] + panel["buttons"])
+                reusable = {
+                    title: url for title, url in verified_by_title.items()
+                    if title and title_counts[title] == 1 and normalize_source_url(url)
+                }
             for card_index, button in enumerate(panel["buttons"]):
+                if url := reusable.get(button["title"]):
+                    cards.append({"url": url, "title": button["title"], "inline_citation": True})
+                    continue
                 url, cleaned = None, True
                 for activation in range(3):
                     expanded = self._result_value(await self._run_json(
                         "evaluate", prefix + "return t?.getAttribute('aria-expanded')==='true'; })()",
                         "--session", session_id,
                     ))
-                    if expanded is not True:
-                        await self._run_json("press", "Enter", "--selector", selector, "--session", session_id)
+                    input_restored = expanded is True or await activate_group()
                     rebound = False
                     for _ in range(4):
                         rebound = self._result_value(await self._run_json(
@@ -2451,6 +2858,8 @@ class BskCliClient:
                             break
                         await asyncio.sleep(self.poll_interval)
                     if rebound is not True:
+                        if not input_restored:
+                            return cards, False, True
                         continue
                     try:
                         url, cleaned = await self._chatgpt_source_button_url(session_id, f"{index}-{card_index}")
@@ -2497,9 +2906,15 @@ class BskCliClient:
         selector = f'[role=dialog][data-state=open] [data-look4geo-source-card="{card_id}"]'
         before = await self._run_json(*tab_args)
         existing = {tab["tab_id"] for tab in before["tabs"]}
-        await self._run_json(
-            "press", "Enter", "--selector", selector, "--session", session_id,
-        )
+        try:
+            await self._run_json(
+                "press", "Enter", "--selector", selector, "--session", session_id,
+            )
+        except BrowserControlInterrupted as error:
+            # BrowserSkill reports this after dispatch. Read the popup that
+            # may already exist; never send the key again on this path.
+            if _APPLIED_INPUT_RESTORE_ERROR not in str(error).casefold():
+                raise
         opened = {}
         urls = set()
         for _ in range(5):
@@ -2536,9 +2951,7 @@ class BskCliClient:
                 break
             result = await self._run_json(
                 "evaluate",
-                "(() => { const panel = [...document.querySelectorAll('aside')]"
-                ".find(node => node.getClientRects().length && "
-                "(node.innerText || '').trim().startsWith('Sources')); "
+                "(() => { " + _GROK_SOURCE_PANEL_JS +
                 "const button = panel?.querySelector('button[aria-controls][aria-expanded=\"false\"]'); "
                 "if (!button) return false; button.click(); return true; })()",
                 "--session", session_id, timeout=30,
@@ -2573,6 +2986,7 @@ class BskCliClient:
                 raise RuntimeError("Gemini citation controls could not be fully observed")
         cards: list[dict] = []
         try:
+            incomplete_groups = []
             for index, label in enumerate(labels):
                 selector = f'[data-look4geo-gemini-citation="{index}"]'
                 bind = (
@@ -2581,19 +2995,29 @@ class BskCliClient:
                     "/View source details|查看引用来源详情|查看引用來源詳情/.test(b.getAttribute('aria-label') || '')); "
                     f"const button=buttons[{index}]; "
                     "if(!button || button.getAttribute('aria-label') !== " + json.dumps(label) + ") return false; "
-                    f"button.setAttribute('data-look4geo-gemini-citation','{index}'); return true; }})()"
+                    f"button.setAttribute('data-look4geo-gemini-citation','{index}'); "
+                    r"const extra=(button.innerText||'').match(/\+\s*(\d+)/); "
+                    "return {expected_count:1+Number(extra?.[1]||0)}; })()"
                 )
-                if self._result_value(await self._run_json(
+                binding = self._result_value(await self._run_json(
                     "evaluate", bind, "--session", session_id, timeout=30
-                )) is not True:
+                ))
+                if not isinstance(binding, dict) or not binding.get("expected_count"):
                     raise RuntimeError("Gemini citation controls changed before opening a source dialog")
+                expected_count = int(binding["expected_count"])
                 await self._run_json(
                     "press", "Enter", "--selector", selector, "--session", session_id, timeout=30
                 )
                 panel_page: dict = {"panel_found": False, "cards": []}
+                valid_count = 0
+                excluded = frozenset(PLATFORMS["gemini"]["excluded_source_domains"])
                 for _ in range(4):
                     panel_page = await self._source_panel_page(session_id, "gemini")
-                    if panel_page.get("panel_found") and panel_page.get("cards"):
+                    valid_count = len({
+                        url for card in panel_page.get("cards", [])
+                        if (url := normalize_source_url(str(card.get("url") or ""), excluded_domains=excluded))
+                    })
+                    if panel_page.get("panel_found") and valid_count >= expected_count:
                         break
                     await asyncio.sleep(self.poll_interval)
                 if not panel_page.get("panel_found"):
@@ -2602,8 +3026,12 @@ class BskCliClient:
                 if not dialog_cards:
                     raise RuntimeError(f"Gemini source dialog {index + 1} opened but no source links were read")
                 cards.extend(dialog_cards)
+                if valid_count < expected_count:
+                    incomplete_groups.append(f"Gemini citation {index + 1} showed {valid_count}/{expected_count} source links")
                 # Opening the next citation changes the active source dialog. An
                 # untargeted Escape can invalidate shared control of the page.
+            if incomplete_groups:
+                raise RuntimeError("; ".join(incomplete_groups))
         except (RuntimeError, BrowserControlInterrupted, asyncio.TimeoutError) as error:
             if not cards:
                 raise
@@ -2612,25 +3040,37 @@ class BskCliClient:
 
     async def _collect_gemini_view_sources(self, session_id: str) -> list[dict]:
         """Read the answer's separate View sources sidebar, including scrolled cards."""
-        observation = await self._run_json("observe", "--session", session_id, timeout=30)
-        controls = CONTROL_REF_PATTERN.findall(str(observation.get("text", "")))
+        async def controls() -> list[tuple[str, str]]:
+            observation = await self._run_json("observe", "--session", session_id, timeout=30)
+            return CONTROL_REF_PATTERN.findall(str(observation.get("text", "")))
+
+        async def press_control(control: tuple[str, str]) -> None:
+            ref, label = control
+            try:
+                await self._run_json("press", "Enter", "--ref", ref, "--session", session_id, timeout=30)
+            except RuntimeError as error:
+                if "input clock changed before native dispatch" not in str(error).casefold():
+                    raise
+                refreshed = next((ref for ref, name in reversed(await controls()) if name == label), None)
+                if refreshed is None:
+                    raise RuntimeError(f"Gemini source control disappeared: {label}") from error
+                await self._run_json("press", "Enter", "--ref", refreshed, "--session", session_id, timeout=30)
+
+        initial_controls = await controls()
         source_labels = {"View sources", "查看来源", "查看信源", "查看來源"}
-        direct_ref = next((ref for ref, label in reversed(controls) if label in source_labels), None)
-        if direct_ref:
-            await self._run_json("press", "Enter", "--ref", direct_ref, "--session", session_id, timeout=30)
+        direct = next((item for item in reversed(initial_controls) if item[1] in source_labels), None)
+        if direct:
+            await press_control(direct)
         else:
-            menu_refs = [ref for ref, label in controls if label in {"Show more options", "更多选项", "更多選項"}]
-            if not menu_refs:
+            menu_labels = {"Show more options", "更多选项", "更多選項"}
+            menu = next((item for item in reversed(initial_controls) if item[1] in menu_labels), None)
+            if not menu:
                 return []
-            await self._run_json("press", "Enter", "--ref", menu_refs[-1], "--session", session_id, timeout=30)
+            await press_control(menu)
             for _ in range(4):
-                observation = await self._run_json("observe", "--session", session_id, timeout=30)
-                source_ref = next((
-                    ref for ref, label in CONTROL_REF_PATTERN.findall(str(observation.get("text", "")))
-                    if label in source_labels
-                ), None)
-                if source_ref:
-                    await self._run_json("press", "Enter", "--ref", source_ref, "--session", session_id, timeout=30)
+                source = next((item for item in await controls() if item[1] in source_labels), None)
+                if source:
+                    await press_control(source)
                     break
                 await asyncio.sleep(self.poll_interval)
             else:
@@ -2715,22 +3155,54 @@ class BskCliClient:
         )
 
     async def _open_source_panel(self, session_id: str, platform: str) -> dict:
+        if platform == "perplexity":
+            selector = '[data-look4geo-perplexity-sources="true"]'
+            expression = (
+                "(() => { const buttons = [...document.querySelectorAll('main button')]; "
+                f"const panels = [...document.querySelectorAll({json.dumps(_PERPLEXITY_SOURCE_PANEL)})]; "
+                "const opened = panels.some(panel => panel.getClientRects().length); "
+                "for (const button of buttons) button.removeAttribute('data-look4geo-perplexity-sources'); "
+                "for (const button of buttons.reverse()) { "
+                "if (!button.getClientRects().length) continue; "
+                "const labels=[button.getAttribute('aria-label'),button.innerText]; "
+                r"const count=labels.map(t=>(t||'').trim().match(/^(\d+)\s*(?:sources?|个来源|個來源)$/i)).find(Boolean); "
+                "if (!count) continue; "
+                "button.setAttribute('data-look4geo-perplexity-sources','true'); "
+                "return {expected_count:Number(count[1]),opened}; "
+                "} return null; })()"
+            )
+            value = self._result_value(await self._run_json(
+                "evaluate", expression, "--session", session_id, timeout=30
+            ))
+            if not isinstance(value, dict) or not value.get("expected_count"):
+                return {"found": False, "opened": False}
+            if not value.get("opened"):
+                await self._run_json("click", "--selector", selector, "--session", session_id, timeout=30)
+            return {"found": True, "opened": True, "expected_count": value["expected_count"]}
         if platform == "grok":
             expression = (
-                "(() => { const triggers = [...document.querySelectorAll("
+                "(() => { " + _GROK_SOURCE_PANEL_JS +
+                "if(modernTrigger){const match=(modernTrigger.innerText||'').match(/(\\d+)\\s*(?:sources?|个来源|個來源)/i);"
+                "modernTrigger.setAttribute('data-look4geo-grok-source-trigger','true');"
+                "return {found:true,modern:true,opened:Boolean(panel),expected_count:match?Number(match[1]):0};} "
+                "const triggers = [...document.querySelectorAll("
                 "'[role=button][aria-label*=source i]')].filter(node => node.getClientRects().length); "
                 "const trigger = triggers.at(-1); if (!trigger) "
                 "return {found:false,opened:false,expected_count:0}; "
                 "const match = (trigger.getAttribute('aria-label') || '').match(/(\\d+)\\s+sources?/i); "
                 "const expected_count = match ? Number(match[1]) : 0; "
-                "const panel = [...document.querySelectorAll('aside')].find(node => "
-                "node.getClientRects().length && (node.innerText || '').trim().startsWith('Sources')); "
                 "if (panel) return {found:true,opened:true,expected_count}; "
                 "try { trigger.click(); return {found:true,opened:true,expected_count}; } "
                 "catch (error) { return {found:true,opened:false,expected_count,diagnostic:String(error)}; } })()"
             )
             result = await self._run_json("evaluate", expression, "--session", session_id, timeout=30)
             value = self._result_value(result)
+            if isinstance(value, dict) and value.get("modern") and not value.get("opened"):
+                await self._run_json(
+                    "click", "--selector", '[data-look4geo-grok-source-trigger="true"]',
+                    "--session", session_id, timeout=30,
+                )
+                value["opened"] = True
             return value if isinstance(value, dict) else {"found": False, "opened": False}
         if platform == "baidu":
             expression = (
@@ -2842,12 +3314,23 @@ class BskCliClient:
         )
 
     async def _source_panel_page(self, session_id: str, platform: str) -> dict:
+        if platform == "perplexity":
+            expression = (
+                f"(() => {{ const panel=[...document.querySelectorAll({json.dumps(_PERPLEXITY_SOURCE_PANEL)})]"
+                ".filter(node=>node.getClientRects().length).at(-1); "
+                "if(!panel)return {panel_found:false,cards:[]}; "
+                "return {panel_found:true,cards:[...panel.querySelectorAll('a[href]')]"
+                ".map(a=>({url:a.href,title:a.innerText.trim().split('\\n')[1]||a.innerText.trim()}))}; })()"
+            )
+            value = self._result_value(await self._run_json(
+                "evaluate", expression, "--session", session_id, timeout=30
+            ))
+            return value if isinstance(value, dict) else {"panel_found": False, "cards": []}
         if platform == "grok":
             expression = (
-                "(() => { const panel = [...document.querySelectorAll('aside')].find(node => "
-                "node.getClientRects().length && (node.innerText || '').trim().startsWith('Sources')); "
+                "(() => { " + _GROK_SOURCE_PANEL_JS +
                 "if (!panel) return {panel_found:false,cards:[],collapsed_count:0}; "
-                "const cards = [...panel.querySelectorAll('a.block[href]')].map(anchor => ({"
+                "const cards = [...panel.querySelectorAll(modernTrigger?'a[href]':'a.block[href]')].map(anchor => ({"
                 "url:anchor.href,title:(anchor.innerText || '').trim() || null,snippet:null})); "
                 "const collapsed_count = panel.querySelectorAll('button[aria-controls][aria-expanded=\"false\"]').length; "
                 "return {panel_found:true,cards,collapsed_count}; })()"
@@ -3118,6 +3601,8 @@ class BrowserSkillAdapter(ProbeAdapter):
                     break
                 session_id = await self.client.start(platform)
                 locale_verified = None
+                if isinstance(self.client, BskCliClient) and not request.collect_sources:
+                    self.client._answer_only_sessions.add(session_id)
                 if isinstance(self.client, BskCliClient) and platform == "chatgpt":
                     self.client._buyer_locales[session_id] = request.buyer_baseline.locale
                 try:
@@ -3164,6 +3649,7 @@ class BrowserSkillAdapter(ProbeAdapter):
                     if isinstance(self.client, BskCliClient):
                         locale_verified = self.client._locale_verified.pop(session_id, None)
                         self.client._buyer_locales.pop(session_id, None)
+                        self.client._answer_only_sessions.discard(session_id)
                     try:
                         await self.client.stop(session_id)
                     except Exception:
@@ -3196,7 +3682,7 @@ class BrowserSkillAdapter(ProbeAdapter):
                     query_normalized=normalized.changed,
                 )
             artifact_paths = []
-            if output.source_evidence:
+            if request.collect_sources and output.source_evidence:
                 try:
                     evidence_root = self.artifact_root / "_source_evidence"
                     evidence_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -3269,7 +3755,7 @@ class BrowserSkillAdapter(ProbeAdapter):
             diagnostic = str(error)
             failure = FailureKind.UNKNOWN
             if (
-                platform in {"gemini", "chatgpt"}
+                platform in {"gemini", "chatgpt", "copilot"}
                 and (
                     "submission state did not change" in diagnostic.casefold()
                     or "prompt entry could not be verified" in diagnostic.casefold()

@@ -51,6 +51,10 @@ def build_adapters(root: Path, runtime: str = "default") -> dict[str, object]:
         client=BskCliClient(chatgpt_browser_id, allow_unconfigured=True),
         artifact_root=root / "data/runs",
     )
+    copilot_browser_id = os.environ.get("LOOK4GEO_COPILOT_BROWSER_ID", "").strip()
+    copilot_browser = BrowserSkillAdapter(
+        client=BskCliClient(copilot_browser_id), artifact_root=root / "data/runs",
+    ) if copilot_browser_id else browser
     chains = {
         "doubao": [browser],
         "deepseek": [browser],
@@ -65,6 +69,7 @@ def build_adapters(root: Path, runtime: str = "default") -> dict[str, object]:
         # AI-Search-Hub resets a large debug profile during Grok fallback, which
         # is unsafe inside WorkBuddy's guarded filesystem. Keep Grok local-only.
         "grok": [browser],
+        "copilot": [copilot_browser],
     }
     if parse_camoufox_mode(os.environ.get("LOOK4GEO_CAMOUFOX_ENABLED")) != "disabled":
         profile_dir = Path(

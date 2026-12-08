@@ -271,7 +271,7 @@ async def test_chatgpt_grouped_citation_resolves_source_button_through_owned_tab
     assert sources[0].source_role.value == "cited"
     actions = [call[0] for call in client.calls]
     assert actions.index("scroll-to") < actions.index("press")
-    assert sum(call[:2] == ("press", "Enter") for call in client.calls) == 2
+    assert sum(call[:2] == ("press", "Enter") for call in client.calls) == 1
     assert [call[2] for call in client.calls if call[:2] == ("tab", "close")] == (["3"] if close_denied else ["3", "2"])
     if close_denied:
         assert ("tab", "select", "1", "--session", "session") in client.calls

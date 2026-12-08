@@ -41,6 +41,7 @@ class JobStatus(StrEnum):
 
 class FailureKind(StrEnum):
     LOGIN_REQUIRED = "login_required"
+    PLATFORM_UNAVAILABLE = "platform_unavailable"
     RATE_LIMITED = "rate_limited"
     SEND_FAILED = "send_failed"
     EXTRACTION_FAILED = "extraction_failed"
@@ -60,6 +61,7 @@ class SourceEvidenceOrigin(StrEnum):
 
 class SourceCaptureStatus(StrEnum):
     CAPTURED = "captured"
+    SKIPPED = "skipped"
     NONE_EXPOSED = "none_exposed"
     UNSUPPORTED = "unsupported"
     FAILED = "failed"
@@ -78,6 +80,7 @@ class StrictModel(BaseModel):
 
 class ProbeRequest(StrictModel):
     prompt: str = Field(min_length=1)
+    collect_sources: bool = True
     buyer_baseline: BuyerBaseline = BuyerBaseline.ENGLISH
     mode: RouteMode = RouteMode.AUTO
     platforms: list[str] = Field(default_factory=list)

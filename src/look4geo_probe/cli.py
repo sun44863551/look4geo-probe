@@ -61,6 +61,7 @@ def run(
     timeout: float | None = typer.Option(None, "--timeout", min=1, max=1800),
     repeats: int = typer.Option(1, min=1, max=10),
     buyer_baseline: BuyerBaseline = typer.Option(BuyerBaseline.ENGLISH, "--buyer-baseline"),
+    collect_sources: bool = typer.Option(True, "--collect-sources/--no-collect-sources"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     async def execute():
@@ -73,6 +74,7 @@ def run(
         submission = await service.run(
             ProbeRequest(
                 prompt=prompt,
+                collect_sources=collect_sources,
                 buyer_baseline=buyer_baseline,
                 mode=mode,
                 platforms=platform or [],

@@ -51,6 +51,7 @@ it from mention and citation denominators.
 - `sources` records only links visibly exposed by the current product UI. It does not claim to reveal unexposed sources used internally by a model.
 - `cited` means linked in the selected answer. `surfaced` means shown in a visible source/results panel but not linked in that answer.
 - `source_capture_status: captured` means visible sources were collected. `none_exposed` means the UI exposed none.
+- Source collection is enabled by default. For answer-only collection, pass `--no-collect-sources` to the local CLI or `collect_sources: false` to `probe_run`. The result marks source capture as `skipped`.
 - `source_capture_status: failed` is an extraction problem, described by `source_capture_diagnostic`; it is separate from the answer `status` and must not be reported as "not mentioned" or "no sources".
 - Preserve legacy `citations` and return the richer `sources` records as well.
 - Keep `quality_status` separate from answer `status`: `passed` confirms an expected alias, `review_required` flags structural concerns such as a non-ASCII URL hyphen, and `failed` means configured expected terms were absent. Exclude quality failures from trusted business measurements.

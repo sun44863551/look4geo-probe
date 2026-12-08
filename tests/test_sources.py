@@ -132,3 +132,17 @@ def test_citations_from_sources_keeps_only_cited_sources_with_title_labels():
     assert [citation.model_dump() for citation in citations] == [
         {"url": "https://example.com/cited", "label": "Evidence"}
     ]
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("https://www.google.com/search?q=https%3A%2F%2Fscience.nasa.gov%2Fmission%2Fwebb%2F&authuser=1",
+     "https://science.nasa.gov/mission/webb/"),
+    ("https://www.google.com/search?q=Webb+telescope",
+     "https://www.google.com/search?q=Webb+telescope"),
+    ("https://www.google.com/search?q=https%3A%2F%2Fexample.org%2F&ibp=oshop",
+     "https://www.google.com/search?q=https%3A%2F%2Fexample.org%2F&ibp=oshop"),
+    ("https://www.google.com.example.org/search?q=https%3A%2F%2Fexample.org%2F",
+     "https://www.google.com.example.org/search?q=https%3A%2F%2Fexample.org%2F"),
+])
+def test_normalize_source_url_unwraps_only_explicit_website_from_google_search_link(url, expected):
+    assert normalize_source_url(url) == expected

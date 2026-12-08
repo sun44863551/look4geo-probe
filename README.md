@@ -29,6 +29,12 @@ Platform selection is explicit and remains under the caller's control. The curre
 - Gemini
 - Perplexity
 - Grok
+- Microsoft Copilot Chat (`copilot`)
+
+Select Copilot with `--mode manual --platform copilot`. It uses the configured
+BrowserSkill profile. Set `LOOK4GEO_COPILOT_BROWSER_ID` when Copilot uses a
+dedicated profile. Microsoft region restrictions are reported as
+`platform_unavailable` before sending the prompt.
 
 Qwen is not an active platform in the current unified configuration. The BrowserSkill Gemini adapter defaults to Flash. Set `LOOK4GEO_GEMINI_MODE=auto` in `config/local.env` for accounts with the Gemini Auto web mode. Set `LOOK4GEO_GEMINI_MODE=flash-lite` explicitly to sample Flash-Lite. The adapter verifies the configured mode before submission. If the signed-in account opens Gemini at a URL such as `/u/1/app`, set `LOOK4GEO_GEMINI_ACCOUNT_SLOT=1` in the same file. Record the mode and account used with each baseline. API-based model answers are outside the probe's measurement path.
 
@@ -131,6 +137,10 @@ scripts/probe-local run \
 ```
 
 The default buyer baseline is English. Japanese and Korean baselines must be selected explicitly with `japan` or `korea`.
+
+Source collection is enabled by default. Use `--no-collect-sources` for an answer-only CLI run, or set `collect_sources: false` in an MCP request or a batch specification. Answer-only runs skip source-panel and citation extraction and return `source_capture_status: skipped`. The raw answer retains any URLs the platform wrote directly into its text.
+
+Gemini samples with source collection enabled check the live answer and its saved conversation before reporting source coverage. The probe retains links from both readings. An unreadable or inconsistent verification is recorded as a source capture failure, with the answer and any observed links still available.
 
 ## MCP and WorkBuddy
 

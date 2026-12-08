@@ -34,6 +34,17 @@ def test_cli_batch_plan_supports_both_shapes_without_browser_access(tmp_path):
         assert payload['sampling_mode_policy'] == 'ordinary_chat_or_search_only'
 
 
+def test_answer_only_batch_accepts_skipped_capture_without_merging_modes():
+    from look4geo_probe.batch import BatchSpec, complete
+
+    spec = BatchSpec.model_validate(dict(config(), collect_sources=False))
+    cell = spec.plan()['cells'][0]
+    result = answer(cell)
+    result['attempts'][0]['source_capture_status'] = 'skipped'
+    assert complete(dict(cell, result=result))
+    assert not complete(dict(cell, result=result, collect_sources=True))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('schedule', ['same-platform', 'platform-per-instance'])
 async def test_parallel_schedules_keep_one_operation_per_browser_and_resume(tmp_path, schedule):

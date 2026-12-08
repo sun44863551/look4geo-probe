@@ -11,6 +11,7 @@ from .models import (
     PlatformHealth,
     ProbeRequest,
     ProbeResult,
+    SourceCaptureStatus,
 )
 from .storage import ProbeStore, StoredJob
 from .quality import assess_attempt_quality
@@ -107,6 +108,11 @@ class ProbeService:
                 for sample_index in range(1, request.repeats + 1):
                     started_at = datetime.now(timezone.utc)
                     attempt = await self.adapters[name].run(name, request)
+                    if not request.collect_sources:
+                        attempt = attempt.model_copy(update={
+                            "source_capture_status": SourceCaptureStatus.SKIPPED,
+                            "source_capture_diagnostic": None,
+                        })
                     attempt = assess_attempt_quality(attempt, request)
                     attempts.append(
                         attempt.model_copy(

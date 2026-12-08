@@ -19,12 +19,14 @@ class ProbeMcpTools:
         expected_terms: list[str] | None = None,
         timeout: float | None = None,
         buyer_baseline: str = "english",
+        collect_sources: bool = True,
     ) -> dict:
         """Submit one job to the serial browser queue; poll status until terminal.
 
         Do not fan out browser jobs with parallel tool calls. Multiple platforms
         and repeats belong in one request. A queued job has not started sampling;
         do not resubmit it or treat queue wait as a platform failure.
+        Set collect_sources=False for answer-only sampling.
         """
         if timeout is not None and not 1 <= timeout <= 1800:
             raise ValueError("timeout must be between 1 and 1800 seconds")
@@ -36,6 +38,7 @@ class ProbeMcpTools:
         submission = await self.service.run(
             ProbeRequest(
                 prompt=prompt,
+                collect_sources=collect_sources,
                 buyer_baseline=buyer_baseline,
                 mode=RouteMode(mode),
                 platforms=platforms or [],

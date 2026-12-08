@@ -38,7 +38,7 @@ For several named platforms, repeat `--platform`, for example:
 The optional local `look4geo-probe` MCP tools expose the same service and result schema.
 
 Active platform IDs are `doubao`, `deepseek`, `yuanbao`, `baidu`, `chatgpt`,
-`gemini`, `perplexity`, and `grok`. Baidu uses the same unified CLI/MCP tool;
+`gemini`, `perplexity`, `grok`, and `copilot`. Baidu uses the same unified CLI/MCP tool;
 there is no separate Baidu tool. Qwen is not an active platform.
 
 ChatGPT requires `LOOK4GEO_CHATGPT_BROWSER_ID` from the isolated probe Chrome
@@ -73,6 +73,7 @@ sample, not "not mentioned", and must be excluded from mention/citation rates.
 - `sources` contains only source links visibly exposed by the product UI for this answer. It is not a list of every source the model may have used internally.
 - `cited` means the source was linked from the selected answer; `surfaced` means the UI showed it in a source/results panel but the answer did not link it.
 - `source_capture_status: captured` means at least one visible source was collected; `none_exposed` means the UI exposed none.
+- Source collection is enabled by default. For answer-only collection, pass `--no-collect-sources` to the local CLI or `collect_sources: false` to `probe_run`. The result marks source capture as `skipped`.
 - `source_capture_status: failed` means source extraction failed. Read `source_capture_diagnostic`; do not turn this into "no sources" and do not change a successful answer `status` to failed.
 - Keep legacy `citations` in reports alongside the richer `sources` field.
 - Treat answer `status` as transport/extraction status. Report `quality_status` separately: `passed` means an expected alias matched, `review_required` means a structural warning such as a non-ASCII URL hyphen, and `failed` means configured expected terms were absent. Never count `quality_status: failed` as a trustworthy business answer.

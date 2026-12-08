@@ -28,10 +28,12 @@ def test_auto_mixed_market_balances_regions():
 
 
 def test_mixed_market_records_gap_when_international_unavailable():
+    router = make_router()
     health = all_healthy()
-    for name in ("chatgpt", "gemini", "perplexity", "grok"):
-        health[name] = PlatformHealth(available=False, reason="offline")
-    decision = make_router().route(
+    for name, platform in router.platforms.items():
+        if platform["region"] == "international":
+            health[name] = PlatformHealth(available=False, reason="offline")
+    decision = router.route(
         ProbeRequest(prompt="比较中国和海外新能源汽车品牌认知"), health
     )
     assert decision.selected_platforms

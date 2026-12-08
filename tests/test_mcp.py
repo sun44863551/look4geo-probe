@@ -69,6 +69,16 @@ async def test_mcp_run_accepts_repeat_count():
 
 
 @pytest.mark.asyncio
+async def test_mcp_run_can_skip_source_collection():
+    service = FakeService()
+    tools = ProbeMcpTools(service)
+    await tools.probe_run("source?", collect_sources=False)
+    assert service.last_request.collect_sources is False
+    await tools.probe_run("source?")
+    assert service.last_request.collect_sources is True
+
+
+@pytest.mark.asyncio
 async def test_mcp_run_accepts_expected_terms_for_quality_review():
     service = FakeService()
     tools = ProbeMcpTools(service)

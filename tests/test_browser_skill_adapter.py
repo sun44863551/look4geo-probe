@@ -360,6 +360,7 @@ def test_browser_skill_defines_every_probe_platform():
         "gemini",
         "perplexity",
         "grok",
+        "copilot",
     }
 
 
@@ -1104,7 +1105,8 @@ async def test_gemini_reads_answer_dom_when_rendered_inner_text_is_incomplete(sh
                 "global.location={hostname:'gemini.google.com'};"
                 "const txt=value=>({nodeType:3,nodeValue:value});"
                 "const el=(tag,children)=>({nodeType:1,tagName:tag,childNodes:children,"
-                "getAttribute:()=>null,innerText:'',closest:s=>s==='model-response'?{}:null,querySelectorAll:()=>[]});"
+                "getAttribute:()=>null,innerText:'',matches:s=>s.split(',').includes(tag.toLowerCase()),"
+                "closest:s=>s==='model-response'?{querySelectorAll:()=>[]}:null,querySelectorAll:()=>[]});"
                 "const answer=el('DIV',[el('P',[txt('Robots.txt guides '),el('B',[txt('crawlers')]),txt('.')]),"
                 "el('SCRIPT',[txt('ignore me')]),el('P',[txt('A sitemap lists URLs.')])]);"
                 "answer.innerText=process.argv[2];"
@@ -1312,6 +1314,8 @@ class GeminiMultiSourceClient(BskCliClient):
             )}
         if args[:2] == ("press", "Enter"):
             self.focus_index += 1
+        if args[0] == "evaluate" and "data-look4geo-gemini-citation" in args[1]:
+            return {"value": {"expected_count": 1}}
         return {"value": True}
 
     async def _source_panel_page(self, session_id, platform):
@@ -3241,6 +3245,27 @@ async def test_gemini_reads_direct_view_sources_control():
 
 
 @pytest.mark.asyncio
+async def test_gemini_reobserves_sidebar_control_after_undispatched_input():
+    client = BskCliClient("81483588", poll_interval=0)
+    snapshots = iter(['@e2 button "View sources"', '@e8 button "View sources"'])
+    pressed = []
+    card = {"url": "https://example.org/source"}
+
+    async def run(*args, **kwargs):
+        if args[0] == "observe":
+            return {"text": next(snapshots)}
+        if args[0] == "press":
+            pressed.append(args[3])
+            if args[3] == "@e2":
+                raise RuntimeError("The browser's input clock changed before native dispatch")
+        return {"value": {"panel_found": True, "at_end": True, "cards": [card]}}
+
+    client._run_json = run
+    assert await client._collect_gemini_view_sources("session") == [card]
+    assert pressed == ["@e2", "@e8"]
+
+
+@pytest.mark.asyncio
 async def test_gemini_binds_source_buttons_by_verified_label_between_dialogs():
     class Client(GeminiMultiSourceClient):
         async def _run_json(self, *args, **kwargs):
@@ -3353,7 +3378,14 @@ async def test_chatgpt_answer_poll_keeps_existing_strict_observation_retry(monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('effect_state', ['not_applied', 'unknown'])
-async def test_settling_input_retries_only_when_effect_is_known_not_applied(monkeypatch, effect_state):
+@pytest.mark.parametrize('message', [
+    'Previous operation is still settling; this action was not dispatched',
+    "The browser's input clock changed before native dispatch",
+    'The pointer target moved or disappeared; synchronize before clicking',
+])
+async def test_native_input_retries_only_when_effect_is_known_not_applied(
+    monkeypatch, effect_state, message
+):
     class Client(BskCliClient):
         async def _cooperate_context(self, *args):
             return 'context', 'observation'
@@ -3362,7 +3394,7 @@ async def test_settling_input_retries_only_when_effect_is_known_not_applied(monk
             self.returncode, self.output = rc, output
         async def communicate(self):
             return self.output, b''
-    error = json.dumps({'code': 'cdp_failed', 'message': 'Previous operation is still settling; this action was not dispatched', 'data': {'dispatched': False, 'effect_state': effect_state}}).encode()
+    error = json.dumps({'code': 'cdp_failed', 'message': message, 'data': {'dispatched': False, 'effect_state': effect_state}}).encode()
     replies = iter([Process(1, error), Process(0, b'{"ok":true}')])
     calls = []
     async def spawn(*args, **kwargs):
@@ -3374,10 +3406,10 @@ async def test_settling_input_retries_only_when_effect_is_known_not_applied(monk
     monkeypatch.setattr(browser_skill.asyncio, 'sleep', no_wait)
     if effect_state == 'unknown':
         with pytest.raises(browser_skill.BrowserControlInterrupted):
-            await Client('test-browser')._run_json('click', '@e1', '--session', 'session')
+            await Client('test-browser')._run_json('click', '--selector', 'button[data-testid=send-button]', '--session', 'session')
         assert len(calls) == 1
     else:
-        assert await Client('test-browser')._run_json('click', '@e1', '--session', 'session') == {'ok': True}
+        assert await Client('test-browser')._run_json('click', '--selector', 'button[data-testid=send-button]', '--session', 'session') == {'ok': True}
         assert len(calls) == 2
 
 
@@ -3429,6 +3461,108 @@ async def test_chatgpt_sources_remain_complete_when_only_final_popup_cleanup_fai
     assert interrupted is True
     assert len(cards) == cleanup_failure_index + 1
     assert client.opened == list(range(cleanup_failure_index + 1))
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_resume_only_reuses_a_unique_verified_card_title():
+    client = BskCliClient("test-browser", poll_interval=0)
+    opened = []
+
+    async def run(*args, **kwargs):
+        if args[0] == "evaluate" and "return {links:" in args[1]:
+            return {"value": {"links": [], "buttons": [
+                {"title": "Saved"}, {"title": "Duplicate"}, {"title": "Duplicate"},
+            ]}}
+        return {"value": True}
+
+    async def open_source(_session, card_id):
+        opened.append(card_id)
+        return f"https://example.com/{card_id}", True
+
+    client._run_json = run
+    client._chatgpt_source_button_url = open_source
+    cards, complete, interrupted = await client._collect_chatgpt_source_group(
+        "session", "", 0, 3,
+        verified_by_title={"Saved": "https://example.com/saved", "Duplicate": "https://example.com/old"},
+    )
+    assert (complete, interrupted) == (True, False)
+    assert opened == ["0-1", "0-2"]
+    assert [card["url"] for card in cards] == [
+        "https://example.com/saved", "https://example.com/0-1", "https://example.com/0-2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_selecting_owned_answer_tab_does_not_attach_browser_action_guards(monkeypatch):
+    async def spawn(*args, **kwargs):
+        assert args == ("bsk", "tab", "select", "42", "--session", "session", "--json")
+        class Process:
+            returncode = 0
+
+            async def communicate(self):
+                return b'{"ok": true}', b""
+
+        return Process()
+
+    async def unexpected_context(*args, **kwargs):
+        pytest.fail("Protocol 2.0 tab selection does not accept action conditions")
+
+    monkeypatch.setattr(browser_skill.asyncio, "create_subprocess_exec", spawn)
+    client = BskCliClient("test-browser")
+    client._cooperate_context = unexpected_context
+    assert await client._run_json("tab", "select", "42", "--session", "session") == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_recovers_source_after_applied_input_with_restore_error():
+    client = BskCliClient("test-browser", poll_interval=0)
+    commands = []
+
+    async def run(*args, **kwargs):
+        commands.append(args[:2])
+        if args[0] == "press":
+            raise browser_skill.BrowserControlInterrupted(
+                "Input completed but temporary input state could not be restored"
+            )
+        if args[:2] == ("tab", "list"):
+            return {"tabs": [{"tab_id": 12, "url": "https://example.org/citation"}]
+                    if ("press", "Enter") in commands else []}
+        return {"ok": True}
+
+    client._run_json = run
+    result = await client._chatgpt_source_button_url("session", "0-0")
+    assert result == ("https://example.org/citation", True)
+    assert commands.count(("press", "Enter")) == 1
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_reads_group_that_opened_despite_input_restore_error(monkeypatch):
+    client = BskCliClient("test-browser", poll_interval=0)
+    pressed = []
+
+    async def run(*args, **kwargs):
+        if args[0] == "press":
+            pressed.append(args)
+            raise browser_skill.BrowserControlInterrupted(
+                "Input completed but temporary input state could not be restored"
+            )
+        script = args[1]
+        if "return t?.getAttribute('aria-expanded')" in script:
+            return {"value": bool(pressed)}
+        if "return {links:" in script:
+            return {"value": {"links": [{"url": "https://example.org/citation"}], "buttons": []}}
+        return {"value": True}
+
+    async def no_sleep(*args):
+        pass
+
+    monkeypatch.setattr(browser_skill.asyncio, "sleep", no_sleep)
+    client._run_json = run
+    cards, complete, interrupted = await client._collect_chatgpt_source_group("session", "", 0, 1)
+    assert (complete, interrupted) == (True, False)
+    assert cards == [{"url": "https://example.org/citation", "inline_citation": True}]
+    assert len(pressed) == 1
+
 
 @pytest.mark.asyncio
 async def test_gemini_stalled_generation_keeps_evidence_for_retry(monkeypatch):
@@ -3548,3 +3682,384 @@ async def test_perplexity_mode_guard_fails_closed_when_search_not_confirmed(resu
             return result
     with pytest.raises(SamplingModeError):
         await Client('browser')._assert_non_work_mode('s', 'perplexity', stage='before_submit')
+
+
+@pytest.mark.asyncio
+async def test_perplexity_reads_separate_source_panel_and_preserves_inline_citation():
+    client = SourceCollectorClient(
+        [{"found": True, "opened": True, "expected_count": 2}],
+        [{"panel_found": True, "cards": [
+            {"url": "https://example.com/cited"},
+            {"url": "https://example.org/search-result"},
+        ]}],
+    )
+    sources, status, _ = await client._collect_visible_sources(
+        "session", "perplexity", [{"url": "https://example.com/cited"}],
+    )
+    assert status == SourceCaptureStatus.CAPTURED
+    assert {source.url: source.source_role for source in sources} == {
+        "https://example.com/cited": SourceRole.CITED,
+        "https://example.org/search-result": SourceRole.SURFACED,
+    }
+
+
+@pytest.mark.asyncio
+async def test_answer_only_probe_skips_source_capture_and_evidence(tmp_path):
+    reply = {"answers": ["Complete answer"], "links": ["https://example.org/"]}
+
+    class Client(DelayedAnswerClient):
+        async def start(self, platform):
+            return "sample-session"
+
+        async def stop(self, session_id):
+            pass
+
+        async def _collect_visible_sources(self, *args):
+            pytest.fail("Answer-only probe must skip source collection")
+
+    client = Client([{"answers": []}, reply, reply, reply])
+    attempt = await BrowserSkillAdapter(client=client, artifact_root=tmp_path).run(
+        "perplexity", ProbeRequest(prompt="question", collect_sources=False)
+    )
+
+    assert attempt.status == JobStatus.SUCCEEDED
+    assert attempt.raw_answer == "Complete answer"
+    assert attempt.source_capture_status.value == "skipped"
+    assert attempt.sources == attempt.citations == attempt.artifact_paths == []
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_answer_only_stream_reads_text_without_extracting_link_elements():
+    class Client(BskCliClient):
+        async def _run_json(self, *args, timeout=30):
+            assert args[0] == "read"
+            return {"items": [{"ref": "@e10", "values": {"text": "Complete answer"}}]}
+
+    client = Client("browser")
+    client._answer_only_sessions.add("session")
+    page = await client._read_stream_page("session", PLATFORMS["gemini"]["answer_selector"])
+    assert page["answers"] == ["Complete answer"]
+    assert page["answer_entries"] == [{"text": "Complete answer", "links": []}]
+
+
+@pytest.mark.asyncio
+async def test_perplexity_opens_reference_list_via_pointer():
+    class Client(BskCliClient):
+        async def _run_json(self, *args, timeout=30):
+            if args[0] == "evaluate":
+                return {"value": {"expected_count": 10, "opened": False}}
+            assert args[:3] == ("click", "--selector", '[data-look4geo-perplexity-sources="true"]')
+            return {"ok": True}
+
+    state = await Client("browser")._open_source_panel("session", "perplexity")
+    assert state == {"found": True, "opened": True, "expected_count": 10}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restored_answer", ["Original answer", "Different answer"])
+@pytest.mark.parametrize(("platform", "url"), [
+    ("perplexity", "https://www.perplexity.ai/session/saved-thread"),
+    ("gemini", "https://gemini.google.com/u/1/app/saved-thread"),
+])
+async def test_source_recovery_requires_matching_saved_answer(restored_answer, platform, url):
+
+    class Client(BskCliClient):
+        async def _navigate(self, session_id, url, *, timeout):
+            return {"tab_id": 42}
+
+        async def _current_url(self, session_id):
+            return url
+
+        async def _answer_page(self, session_id, selector):
+            return {"answers": [restored_answer]}
+
+        async def _collect_visible_sources(self, session_id, platform, answer_links):
+            assert restored_answer == "Original answer"
+            return [], SourceCaptureStatus.CAPTURED, None
+
+    client = Client("browser", poll_interval=0)
+    if restored_answer == "Original answer":
+        assert await client._recover_saved_sources(
+            "session", platform, url, restored_answer
+        ) == ([], SourceCaptureStatus.CAPTURED, None)
+    else:
+        with pytest.raises(RuntimeError, match="answer could not be verified"):
+            await client._recover_saved_sources("session", platform, url, "Original answer")
+
+
+@pytest.mark.asyncio
+async def test_copilot_region_block_is_reported_before_any_input():
+    class Client(BskCliClient):
+        async def _run_json(self, *args, **kwargs):
+            assert args[0] == "navigate"
+            return {"final_url": "https://copilot.com/chat/blocked"}
+
+    result = await Client("browser").probe("session", "copilot", "question", timeout=2)
+    assert result.failure.value == "platform_unavailable"
+    assert result.retryable is False
+    assert result.answer == ""
+    assert not result.login_required
+
+
+@pytest.mark.asyncio
+async def test_copilot_checks_for_late_region_redirect_when_composer_is_missing():
+    class Client(DelayedAnswerClient):
+        urls = iter(["https://copilot.com/chat", "https://copilot.com/chat/blocked"])
+
+        async def _current_url(self, session_id):
+            return next(self.urls)
+
+        async def _wait_composer_available(self, *args, **kwargs):
+            return False
+
+    client = Client([])
+    result = await client.probe("session", "copilot", "question", timeout=2)
+    assert result.failure == FailureKind.PLATFORM_UNAVAILABLE
+    assert client.submit_count == 0
+
+
+@pytest.mark.asyncio
+async def test_copilot_collects_only_the_new_answer_and_its_links():
+    answer = "Webb observes distant galaxies in infrared light."
+    url = "https://science.nasa.gov/mission/webb/"
+    page = {"answers": ["Earlier reply", answer], "answer_entries": [
+        {"text": "Earlier reply", "links": [{"url": "https://example.org/earlier"}]},
+        {"text": answer, "links": [{"url": url, "title": "Webb"}]},
+    ]}
+
+    class Client(DelayedAnswerClient):
+        async def _run_json(self, *args, **kwargs):
+            if args[0] == "navigate":
+                return {"final_url": "https://copilot.com/chat"}
+            return await super()._run_json(*args, **kwargs)
+
+        async def _current_url(self, session_id):
+            suffix = "/conversation/sample-thread" if self.submit_count else ""
+            return "https://copilot.com/chat" + suffix
+
+        async def _open_source_panel(self, session_id, platform):
+            return {"found": False, "opened": False}
+
+        async def _copilot_citation_cards(self, session_id):
+            return [], None
+
+    client = Client([{"answers": ["Earlier reply"]}, page, page, page])
+    result = await client.probe("session", "copilot", "What does Webb observe?", timeout=2)
+    assert client.submit_count == 1
+    assert result.answer == answer
+    assert result.citations == [url]
+    assert result.source_capture_status == SourceCaptureStatus.CAPTURED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft_suffix,expected", [("\u200b\u200c", True), (" unexpected", False)])
+async def test_copilot_accepts_only_its_editor_sentinel_after_the_prompt(draft_suffix, expected):
+    class Client(BskCliClient):
+        async def _run_json(self, *args, **kwargs):
+            assert args[0] == "fill"
+
+        async def _composer_text(self, session_id, selector):
+            return "Exact question" + draft_suffix
+
+    client = Client("browser")
+    if expected:
+        await client._enter_prompt("session", "copilot", None, "Exact question")
+    else:
+        with pytest.raises(RuntimeError, match="prompt entry could not be verified"):
+            await client._enter_prompt("session", "copilot", None, "Exact question")
+
+
+@pytest.mark.asyncio
+async def test_copilot_stops_after_one_send_when_manual_verification_appears():
+    class Client(DelayedAnswerClient):
+        async def _current_url(self, session_id):
+            return "https://copilot.com/chat"
+
+        async def _run_json(self, *args, **kwargs):
+            if args[0] == "observe" and self.submit_count:
+                return {"text": 'dialog "Verification required"'}
+            return await super()._run_json(*args, **kwargs)
+
+    client = Client([{"answers": []}])
+    result = await client.probe("session", "copilot", "Exact question", timeout=2)
+    assert result.login_required
+    assert not result.retryable
+    assert client.submit_count == 1
+
+
+@pytest.mark.asyncio
+async def test_copilot_collects_grouped_citations_from_the_answer_buttons():
+    url = "https://science.nasa.gov/mission/webb/"
+    class Client(BskCliClient):
+        async def _run_json(self, *args, **kwargs):
+            return {"value": {"cards": [{"url": url, "title": "Webb"}], "unreadable": 0}}
+
+        async def _open_source_panel(self, session_id, platform):
+            return {"found": False}
+
+    sources, status, diagnostic = await Client("browser")._collect_visible_sources(
+        "session", "copilot", [{"url": url, "title": "Webb"}],
+    )
+    assert status == SourceCaptureStatus.CAPTURED
+    assert diagnostic is None
+    assert len(sources) == 1
+    empty_body_links = await Client("browser")._collect_visible_sources("session", "copilot", [])
+    sources, status, _ = empty_body_links
+    assert status == SourceCaptureStatus.CAPTURED
+    assert [(s.url, s.source_role) for s in sources] == [(url, SourceRole.CITED)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_sent", [False, True])
+async def test_chatgpt_reconciles_input_clock_failure_before_keyboard_fallback(already_sent):
+    class Client(ChatGPTSubmitClient):
+        async def _run_json(self, *args, **kwargs):
+            if args[0] == "click":
+                self.calls.append(args)
+                raise browser_skill.BrowserControlInterrupted("The browser's input clock changed before native dispatch")
+            if args[0] == "read":
+                self.calls.append(args)
+                items = [{"values": {"text": "original question"}}] if already_sent else []
+                return {"items": items, "truncated": False}
+            return await super()._run_json(*args, **kwargs)
+
+        async def _composer_text(self, *args):
+            return "original question"
+
+    client = Client([{"submitted": True}])
+    await client._submit_prompt("session", "chatgpt", None)
+    assert [call[0] for call in client.calls].count("click") == 1
+    assert [call[:2] for call in client.calls].count(("press", "Enter")) == int(not already_sent)
+
+
+@pytest.mark.asyncio
+async def test_grok_reports_guest_header_before_sending_a_question():
+    class Client(BskCliClient):
+        async def _run_json(self, *args, **kwargs):
+            if args[0] == "navigate":
+                return {"final_url": "https://grok.com/"}
+            if args[0] == "observe":
+                return {"text": '@e2 link "登录"\n@e3 button "注册"\n@e5 textbox "Ask Grok anything"'}
+            pytest.fail(f"Unexpected operation on signed-out Grok page: {args[0]}")
+
+    result = await Client("browser").probe("session", "grok", "Exact question", timeout=2)
+    assert result.login_required
+    assert not result.retryable
+
+
+@pytest.mark.asyncio
+async def test_grok_opens_current_sources_button_with_visible_count():
+    class Client(BskCliClient):
+        async def _run_json(self, *args, **kwargs):
+            if args[0] == "evaluate":
+                assert "conversation-response-sources" in args[1]
+                return {"value": {"found": True, "modern": True, "opened": False, "expected_count": 57}}
+            assert args[:3] == ("click", "--selector", '[data-look4geo-grok-source-trigger="true"]')
+            return {"ok": True}
+
+    client = Client("browser")
+    result = await client._open_source_panel("session", "grok")
+    assert result["opened"]
+    assert result["expected_count"] == 57
+
+
+@pytest.mark.asyncio
+async def test_grok_does_not_finalize_stable_stream_prefix_before_completion():
+    partial = {"answers": ["A stable but incomplete introduction."], "grok_completion_confirmed": False}
+    completed = {"answers": ["A stable but incomplete introduction. Full details follow here."],
+                 "grok_completion_confirmed": True}
+    client = DelayedGrokClient([{"answers": []}, *[partial] * 4, *[completed] * 3])
+    result = await client.probe("session", "grok", "Exact question", timeout=2)
+    assert result.answer == completed["answers"][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("verification", "expected_count", "status"), [
+    ("captured", 2, SourceCaptureStatus.CAPTURED),
+    ("failed", 2, SourceCaptureStatus.FAILED),
+    ("mismatch", 1, SourceCaptureStatus.FAILED),
+])
+async def test_gemini_rechecks_existing_sources_and_preserves_unverified_partial_evidence(
+    verification, expected_count, status
+):
+    first = BskCliClient._source_record(
+        {"url": "https://example.org/first"}, role=SourceRole.CITED,
+        origin=SourceEvidenceOrigin.ANSWER_DOM, excluded_domains=frozenset(),
+    )
+    second = BskCliClient._source_record(
+        {"url": "https://example.org/second"}, role=SourceRole.SURFACED,
+        origin=SourceEvidenceOrigin.SOURCE_PANEL, excluded_domains=frozenset(),
+    )
+
+    class Client(DelayedAnswerClient):
+        async def _current_url(self, session_id):
+            return "https://gemini.google.com/u/1/app/saved-thread"
+
+        async def _collect_visible_sources(self, *args):
+            return [first], SourceCaptureStatus.CAPTURED, None
+
+        async def _recover_saved_sources(self, *args, **kwargs):
+            if verification == "mismatch":
+                raise RuntimeError("saved Gemini answer could not be verified")
+            return [first, second], SourceCaptureStatus(verification), "unreadable citation" if verification == "failed" else None
+
+    reply = {"answers": ["The completed answer."]}
+    client = Client([{"answers": []}, reply, reply, reply])
+    result = await client.probe("session", "gemini", "Exact question", timeout=2)
+    assert result.answer == reply["answers"][0]
+    assert result.source_capture_status == status
+    assert len(result.sources) == expected_count
+    assert result.source_evidence["source_checks"]["first_pass"]["source_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_gemini_saved_source_scan_waits_for_late_links_and_ignores_only_citation_decoration():
+    url = "https://gemini.google.com/u/1/app/saved-thread"
+    link = {"url": "https://esa.int/example", "title": "ESA"}
+    checks = []
+
+    class Client(BskCliClient):
+        async def _navigate(self, session_id, target, *, timeout):
+            return {}
+
+        async def _current_url(self, session_id):
+            return url
+
+        async def _answer_page(self, session_id, selector):
+            assert session_id not in self._stream_read_sessions
+            checks.append(True)
+            if len(checks) == 1:
+                self._stream_read_sessions.add(session_id)
+            return {
+                "answers": ["The original answer. ESA.int"],
+                "gemini_answer_core": "The original answer.",
+                "gemini_source_controls": ["View source details"],
+                "answer_entries": [{"text": "The original answer. ESA.int",
+                                    "links": [link] if len(checks) >= 3 else []}],
+            }
+
+        async def _collect_visible_sources(self, session_id, platform, links):
+            assert links == [link]
+            return [], SourceCaptureStatus.NONE_EXPOSED, None
+
+    result = await Client("browser", poll_interval=0)._recover_saved_sources(
+        "session", "gemini", url, "The original answer.",
+    )
+    assert len(checks) == 5
+    assert result[1] == SourceCaptureStatus.FAILED
+    assert "showed source controls" in result[2]
+
+
+@pytest.mark.asyncio
+async def test_gemini_keeps_other_citations_when_a_group_advertises_an_unreadable_second_link():
+    class Client(GeminiMultiSourceClient):
+        async def _run_json(self, *args, **kwargs):
+            if args[0] == "evaluate" and "data-look4geo-gemini-citation','0'" in args[1]:
+                return {"value": {"expected_count": 2}}
+            return await super()._run_json(*args, **kwargs)
+
+    sources, status, diagnostic = await Client()._collect_visible_sources("session", "gemini", [])
+    assert len(sources) == 3
+    assert status == SourceCaptureStatus.FAILED
+    assert "citation 1 showed 1/2" in diagnostic

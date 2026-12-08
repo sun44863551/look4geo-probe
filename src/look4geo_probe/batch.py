@@ -59,6 +59,7 @@ class BatchSpec(StrictModel):
     questions: list[BatchQuestion] = Field(min_length=1)
     assignments: dict[str, str] = Field(default_factory=dict)
     buyer_baseline: BuyerBaseline = BuyerBaseline.ENGLISH
+    collect_sources: bool = True
     gemini_mode: Literal['auto', 'flash', 'flash-lite'] = 'auto'
     timeout: float = Field(default=420, ge=1, le=1800)
 
@@ -92,9 +93,11 @@ class BatchSpec(StrictModel):
                     cells.append(dict(customer_id=self.customer_id, batch_id=self.batch_id,
                         schedule=self.schedule.value, browser_id=browser, platform=platform,
                         question_id=question.id, prompt=question.prompt,
+                        **({} if self.collect_sources else {"collect_sources": False}),
                         cell_id=hashlib.sha256(json.dumps([browser, platform, question.id]).encode()).hexdigest()))
         return dict(customer_id=self.customer_id, batch_id=self.batch_id,
                     schedule=self.schedule.value, sampling_mode_policy=POLICY,
+                    collect_sources=self.collect_sources,
                     sample_count=len(cells), cells=cells)
 
 
@@ -111,12 +114,15 @@ def save(path: Path, value):
 def complete(record):
     result = record.get('result', {})
     attempts = result.get('attempts', [])
+    source_statuses = (
+        {'captured', 'none_exposed'} if record.get('collect_sources', True) else {'skipped'}
+    )
     return (result.get('prompt') == record['prompt'] and len(attempts) == 1
         and attempts[0].get('platform') == record['platform']
         and attempts[0].get('query_sent') == record['prompt']
         and attempts[0].get('status') == 'succeeded'
         and bool((attempts[0].get('raw_answer') or '').strip())
-        and attempts[0].get('source_capture_status') in {'captured', 'none_exposed'})
+        and attempts[0].get('source_capture_status') in source_statuses)
 
 
 async def connected_instances():
@@ -150,6 +156,7 @@ class BatchRunner:
         proc = await asyncio.create_subprocess_exec(str(REPO/'scripts/probe-local'), 'run',
             cell['prompt'], '--mode', 'manual', '--platform', cell['platform'],
             '--buyer-baseline', self.spec.buyer_baseline.value,
+            '--collect-sources' if self.spec.collect_sources else '--no-collect-sources',
             '--timeout', str(self.spec.timeout), '--json', env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
@@ -246,8 +253,11 @@ class BatchRunner:
                     raise ValueError(f'Instance already belongs to an active batch: {browser}') from error
             manifest = self.output/'spec.json'
             payload = self.spec.model_dump(mode='json')
-            if manifest.exists() and json.loads(manifest.read_text()) != payload:
-                raise ValueError('Output belongs to a different batch specification')
+            if manifest.exists():
+                saved_spec = json.loads(manifest.read_text())
+                saved_spec.setdefault('collect_sources', True)
+                if saved_spec != payload:
+                    raise ValueError('Output belongs to a different batch specification')
             if not manifest.exists() and any(p.name != '.batch.lock' for p in self.output.iterdir()):
                 raise ValueError('Output is not an empty batch directory')
             inventory = self.inventory()

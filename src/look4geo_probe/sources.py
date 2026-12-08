@@ -34,6 +34,23 @@ def normalize_source_url(
 
         redirect_names = {name.casefold() for name in redirect_params}
         query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        # Gemini sometimes wraps an explicit publisher URL in a Google search
+        # link. Only unwrap a single URL query with no other search options.
+        if (
+            redirect_names
+            and parsed.path == "/search"
+            and classify_source_url(url) == SourceKind.SEARCH_ENTRY
+            and all(name in {"q", "authuser"} for name, _ in query_pairs)
+        ):
+            targets = [value for name, value in query_pairs if name == "q"]
+            if (
+                len(targets) == 1
+                and targets[0].startswith(("https://", "http://"))
+                and not any(character.isspace() for character in targets[0])
+            ):
+                return normalize_source_url(
+                    targets[0], redirect_params=(), excluded_domains=excluded_domains
+                )
         for name, value in query_pairs:
             if name.casefold() in redirect_names:
                 destination = urlsplit(value.strip())
@@ -80,6 +97,7 @@ def merge_sources(records: list[SourceRecord]) -> list[SourceRecord]:
             update={
                 "url": normalized_url,
                 "domain": urlsplit(normalized_url).hostname or "",
+                "source_kind": classify_source_url(normalized_url),
             }
         )
         position = positions.get(normalized_url)

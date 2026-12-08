@@ -98,7 +98,8 @@ class GeminiBrowserRuntime(Protocol):
     async def login(self, profile_dir: Path) -> dict: ...
 
     async def probe(
-        self, profile_dir: Path, prompt: str, timeout: float, artifact_dir: Path
+        self, profile_dir: Path, prompt: str, timeout: float, artifact_dir: Path,
+        *, collect_sources: bool = True,
     ) -> GeminiBrowserResult: ...
 
 
@@ -397,8 +398,10 @@ class GeminiPageDriver:
             await asyncio.sleep(self.poll_interval)
 
     async def _capture_diagnostics(
-        self, artifact_dir: Path, stem: str
+        self, artifact_dir: Path | None, stem: str
     ) -> tuple[str, ...]:
+        if artifact_dir is None:
+            return ()
         artifact_dir.mkdir(parents=True, exist_ok=True)
         artifacts: list[str] = []
         screenshot_path = artifact_dir / f"{stem}.png"
@@ -415,7 +418,9 @@ class GeminiPageDriver:
             pass
         return tuple(artifacts)
 
-    async def _probe(self, prompt: str, artifact_dir: Path) -> GeminiBrowserResult:
+    async def _probe(
+        self, prompt: str, artifact_dir: Path | None, *, collect_sources: bool = True
+    ) -> GeminiBrowserResult:
         await self.page.goto(GEMINI_URL, wait_until="domcontentloaded")
         blocked = await self._blocking_result()
         if blocked is not None:
@@ -453,7 +458,7 @@ class GeminiPageDriver:
                 diagnostic="Gemini submission state did not change after 3 attempts",
             )
         answer = await self._wait_for_answer()
-        sources = await extract_gemini_sources(self.page)
+        sources = await extract_gemini_sources(self.page) if collect_sources else []
         artifacts = (
             await self._capture_diagnostics(artifact_dir, "refusal")
             if any(marker in answer.casefold() for marker in REFUSAL_MARKERS)
@@ -476,12 +481,16 @@ class GeminiPageDriver:
         )
 
     async def probe(
-        self, prompt: str, timeout: float, artifact_dir: Path
+        self, prompt: str, timeout: float, artifact_dir: Path,
+        *, collect_sources: bool = True,
     ) -> GeminiBrowserResult:
+        diagnostics_dir = artifact_dir if collect_sources else None
         try:
             async with asyncio.timeout(timeout):
                 for _ in range(3):
-                    result = await self._probe(prompt, artifact_dir)
+                    result = await self._probe(
+                        prompt, diagnostics_dir, collect_sources=collect_sources
+                    )
                     if not (
                         result.status == JobStatus.SUCCEEDED
                         and any(
@@ -500,7 +509,7 @@ class GeminiPageDriver:
                 status=JobStatus.FAILED, failure=FailureKind.SEND_FAILED, diagnostic=str(error),
             )
         except TimeoutError:
-            artifacts = await self._capture_diagnostics(artifact_dir, "timeout")
+            artifacts = await self._capture_diagnostics(diagnostics_dir, "timeout")
             return GeminiBrowserResult(
                 status=JobStatus.FAILED,
                 failure=FailureKind.TIMEOUT,
@@ -594,17 +603,19 @@ class CamoufoxRuntime:
                 return await GeminiPageDriver(page, poll_interval=0.5).login()
 
     async def probe(
-        self, profile_dir: Path, prompt: str, timeout: float, artifact_dir: Path
+        self, profile_dir: Path, prompt: str, timeout: float, artifact_dir: Path,
+        *, collect_sources: bool = True,
     ) -> GeminiBrowserResult:
         profile_dir.mkdir(parents=True, exist_ok=True)
-        artifact_dir.mkdir(parents=True, exist_ok=True)
+        if collect_sources:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
         with self._local_environment():
             from camoufox.async_api import AsyncCamoufox
 
             async with AsyncCamoufox(**self._launch_options(profile_dir)) as context:
                 page = await self._page(context)
                 return await GeminiPageDriver(page, poll_interval=0.5).probe(
-                    prompt, timeout, artifact_dir
+                    prompt, timeout, artifact_dir, collect_sources=collect_sources
                 )
 
 
@@ -664,6 +675,7 @@ class CamoufoxGeminiAdapter(ProbeAdapter):
             request.prompt,
             float(request.options.get("timeout", self.timeout)),
             artifact_dir,
+            **({} if request.collect_sources else {"collect_sources": False}),
         )
         finished_at = datetime.now(timezone.utc)
         common = {
@@ -727,7 +739,9 @@ class CamoufoxGeminiAdapter(ProbeAdapter):
             normalized_answer=answer,
             citations=citations_from_sources(sources),
             sources=sources,
-            source_capture_status=capture_status,
+            source_capture_status=(
+                capture_status if request.collect_sources else SourceCaptureStatus.SKIPPED
+            ),
             **common,
         )
 

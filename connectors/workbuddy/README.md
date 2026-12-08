@@ -25,7 +25,7 @@ platform selection remains `--mode manual` with one or more repeated
 `--platform <name>` flags.
 
 Active platform IDs are `doubao`, `deepseek`, `yuanbao`, `baidu`, `chatgpt`,
-`gemini`, `perplexity`, and `grok`. Baidu remains inside this same unified
+`gemini`, `perplexity`, `grok`, and `copilot`. Baidu remains inside this same unified
 local tool; Qwen is no longer an active platform.
 
 Gemini is also not a separate tool. When `LOOK4GEO_GEMINI_BROWSER_ID`

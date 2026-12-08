@@ -66,7 +66,7 @@ def test_codex_and_workbuddy_use_same_adapter_policy(tmp_path, monkeypatch):
 
     assert set(workbuddy) == {
         "doubao", "deepseek", "yuanbao", "baidu",
-        "chatgpt", "gemini", "perplexity", "grok",
+        "chatgpt", "gemini", "perplexity", "grok", "copilot",
     }
     assert {
         platform: adapter.adapter_names for platform, adapter in workbuddy.items()
@@ -91,6 +91,14 @@ def test_shared_runtime_uses_browser_primary_and_ai_hub_fallback(tmp_path, monke
     assert adapters["perplexity"].adapter_names == ["browser_skill"]
     assert adapters["grok"].adapter_names == ["browser_skill"]
     assert "qwen" not in adapters
+
+
+def test_copilot_uses_explicit_sampling_browser(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOOK4GEO_BROWSER_ID", "shared-browser")
+    monkeypatch.setenv("LOOK4GEO_COPILOT_BROWSER_ID", "copilot-browser")
+    adapter = build_adapters(tmp_path)["copilot"]
+    assert adapter.adapter_names == ["browser_skill"]
+    assert adapter.adapters[0].client.browser_instance_id == "copilot-browser"
 
 
 def test_disabling_camoufox_restores_previous_gemini_chain(tmp_path, monkeypatch):
